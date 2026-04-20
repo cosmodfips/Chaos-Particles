@@ -200,4 +200,21 @@ A: 颜色面板的色相范围是 0-360 度（标准 HSL），绿色约 120，�
 
 ## 📄 License
 
-MIT
+MIT License - 详见 [LICENSE](./LICENSE) 文件
+
+### ⚠️ 免责声明
+
+本项目仅供学习和个人研究使用：
+
+- **网易云音乐相关功能**依赖 [NeteaseCloudMusicApi](https://github.com/Binaryify/NeteaseCloudMusicApi)，所有音乐版权归网易云音乐及其版权方所有
+- 使用音乐功能时请遵守网易云音乐的服务条款和相关法律法规
+- 请勿将本项目用于商业用途或大规模分发
+- 开发者不对使用本项目产生的任何法律问题负责
+
+### 第三方服务
+
+| 服务 | 用途 | 协议/说明 |
+|------|------|----------|
+| NeteaseCloudMusicApi | 音乐搜索/播放 | MIT |
+| 硅基流动 (Silicon Flow) | 语音识别 | 需自行注册 API Key |
+| 网易云音乐 | 音频资源 | 需遵守其服务条款 |
