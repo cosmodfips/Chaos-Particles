@@ -5,6 +5,7 @@ import { ControlPanel } from '../components/ControlPanel';
 import { EmotionPanel } from '../components/EmotionPanel';
 import { ParticleConfigPanel } from '../components/ParticleConfigPanel';
 import { MusicPlayer } from '../components/MusicPlayer';
+import { VideoExpressionPanel } from '../components/VideoExpressionPanel';
 
 export const Home = () => {
   const [emotionPanelOpen, setEmotionPanelOpen] = useState(false);
@@ -20,6 +21,7 @@ export const Home = () => {
       <EmotionPanel isOpen={emotionPanelOpen} onClose={() => setEmotionPanelOpen(false)} />
       <ParticleConfigPanel />
       <MusicPlayer />
+      <VideoExpressionPanel />
     </div>
   );
 };

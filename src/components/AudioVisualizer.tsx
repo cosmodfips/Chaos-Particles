@@ -1,6 +1,6 @@
-import React, { useRef, useMemo, useEffect } from 'react';
+import React, { useRef, useMemo, useEffect, useState } from 'react';
 import { useFrame } from '@react-three/fiber';
-import { OrbitControls, Stars } from '@react-three/drei';
+import { Html, OrbitControls, Stars } from '@react-three/drei';
 import { EffectComposer, Bloom, Noise } from '@react-three/postprocessing';
 import { BlendFunction } from 'postprocessing';
 import * as THREE from 'three';
@@ -9,6 +9,11 @@ import { useEmotionStore } from '../store/useEmotionStore';
 import { useParticleConfigStore } from '../store/useParticleConfigStore';
 import { useMusicStore } from '../store/useMusicStore';
 import { audioAnalyzer } from '../utils/audio';
+import { useRenderModeStore } from '../store/useRenderModeStore';
+import { useVideoExpressionStore } from '../store/useVideoExpressionStore';
+import { FrameProcessor } from '../modules/video-expression/FrameProcessor';
+import { VideoStreamAdapter } from '../modules/video-expression/VideoStreamAdapter';
+import type { VideoExpressionConfig } from '../modules/video-expression/types';
 
 // Custom Shader Material for particles
 const ParticlesMaterial = new THREE.ShaderMaterial({
@@ -20,7 +25,8 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
     uDisplacementScale: { value: 0.2 },
     uOpacity: { value: 0.8 },
     uMouse: { value: new THREE.Vector3(0, 0, 0) },
-    uShape: { value: 0.0 }
+    uShape: { value: 0.0 },
+    uVideoMode: { value: 0.0 }
   },
   vertexShader: `
     uniform float uTime;
@@ -29,6 +35,7 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
     uniform float uDisplacementScale;
     uniform vec3 uMouse;
     uniform float uShape;
+    uniform float uVideoMode;
 
     attribute float size;
     attribute vec3 customColor;
@@ -154,7 +161,7 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
       }
 
       // Apply Mouse Repulsion globally
-      newPosition += mouseDir * repulsion * 1.5;
+      newPosition += mouseDir * repulsion * 1.5 * (1.0 - uVideoMode);
 
       vec4 mvPosition = modelViewMatrix * vec4(newPosition, 1.0);
       gl_Position = projectionMatrix * mvPosition;
@@ -190,11 +197,14 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
 
 const ParticleSystem = () => {
   const pointsRef = useRef<THREE.Points>(null);
+  const videoDebugPointsRef = useRef<THREE.Points>(null);
   const materialRef = useRef<THREE.ShaderMaterial>(ParticlesMaterial);
 
   const audioSource = useAppStore(state => state.audioSource);
   const asrText = useAppStore(state => state.asrText);
   const isMusicPlaying = useMusicStore(state => state.isPlaying);
+  const renderMode = useRenderModeStore(state => state.renderMode);
+  const videoExpression = useVideoExpressionStore();
   
   // 使用粒子配置 store（实时响应参数面板修改）
   const particleConfig = useParticleConfigStore();
@@ -204,9 +214,234 @@ const ParticleSystem = () => {
 
   // 使用粒子配置中的粒子数量（实时响应）
   const particleCount = particleConfig.particleCount;
+  const isVideoMode = videoExpression.enabled && renderMode !== 'text';
+  const streamAdapterRef = useRef(new VideoStreamAdapter());
+  const videoElementRef = useRef<HTMLVideoElement | null>(null);
+  const lastVideoSampleRef = useRef(0);
+  const flowMomentumRef = useRef<Float32Array>(new Float32Array(particleCount * 2));
+  const videoTargetPositionsRef = useRef<Float32Array>(new Float32Array(particleCount * 3));
+  const fadeVideoParticlesRef = useRef<() => void>(() => {});
+  const videoDebugRef = useRef<{ key: string; time: number }>({ key: '', time: 0 });
+  const debugUiFlushRef = useRef(0);
+  const [videoDebugState, setVideoDebugState] = useState({
+    enabled: videoExpression.enabled,
+    renderMode,
+    isVideoMode,
+    sourceType: videoExpression.sourceType,
+    branch: 'idle',
+    readyState: -1,
+    videoWidth: 0,
+    videoHeight: 0,
+    currentTime: 0,
+    sampleCount: 0,
+    activeParticleCount: 0,
+    note: '等待视频模式',
+  });
+  const videoDebugStateRef = useRef(videoDebugState);
+
+  const videoConfig: VideoExpressionConfig = useMemo(() => ({
+    enabled: videoExpression.enabled,
+    renderMode,
+    sampleWidth: videoExpression.sampleWidth,
+    sampleHeight: videoExpression.sampleHeight,
+    sampleStep: videoExpression.sampleStep,
+    brightBias: videoExpression.brightBias,
+    lumaThresholdShift: videoExpression.lumaThresholdShift,
+    edgeThreshold: videoExpression.edgeThreshold,
+    motionThreshold: videoExpression.motionThreshold,
+    temporalSmoothing: videoExpression.temporalSmoothing,
+    flowStrength: videoExpression.flowStrength,
+    pointSize: videoExpression.pointSize,
+    maxPoints: videoExpression.maxPoints,
+  }), [
+    videoExpression.enabled,
+    videoExpression.sampleWidth,
+    videoExpression.sampleHeight,
+    videoExpression.sampleStep,
+    videoExpression.brightBias,
+    videoExpression.lumaThresholdShift,
+    videoExpression.edgeThreshold,
+    videoExpression.motionThreshold,
+    videoExpression.temporalSmoothing,
+    videoExpression.flowStrength,
+    videoExpression.pointSize,
+    videoExpression.maxPoints,
+    renderMode,
+  ]);
+
+  const frameProcessorRef = useRef<FrameProcessor | null>(null);
+  if (!frameProcessorRef.current) {
+    frameProcessorRef.current = new FrameProcessor(videoConfig);
+  }
+
+  useEffect(() => {
+    frameProcessorRef.current?.updateConfig(videoConfig);
+  }, [videoConfig]);
+
+  useEffect(() => {
+    flowMomentumRef.current = new Float32Array(particleCount * 2);
+    videoTargetPositionsRef.current = new Float32Array(particleCount * 3);
+  }, [particleCount]);
+
+  useEffect(() => {
+    pushVideoDebug({
+      branch: isVideoMode ? 'video-mode-active' : 'video-mode-inactive',
+      readyState: videoElementRef.current?.readyState ?? -1,
+      videoWidth: videoElementRef.current?.videoWidth ?? 0,
+      videoHeight: videoElementRef.current?.videoHeight ?? 0,
+      currentTime: videoElementRef.current?.currentTime ?? 0,
+      sampleCount: 0,
+      activeParticleCount: 0,
+      note: isVideoMode ? '已进入视频模式，等待视频帧' : '当前未进入视频模式',
+    }, { force: true });
+  }, [isVideoMode, renderMode, videoExpression.enabled, videoExpression.sourceType]);
+
+  useEffect(() => {
+    if (!isVideoMode && videoDebugPointsRef.current) {
+      videoDebugPointsRef.current.geometry.setDrawRange(0, 0);
+    }
+  }, [isVideoMode]);
+
+  useEffect(() => {
+    if (!isVideoMode) {
+      fadeVideoParticlesRef.current();
+      pushVideoDebug({
+        branch: 'video-effect-disabled',
+        readyState: -1,
+        videoWidth: 0,
+        videoHeight: 0,
+        currentTime: 0,
+        sampleCount: 0,
+        activeParticleCount: 0,
+        note: '视频模式未激活，主粒子继续走文字/球体逻辑',
+      }, { force: true });
+      if (videoElementRef.current) {
+        videoElementRef.current.pause();
+        videoElementRef.current.srcObject = null;
+        videoElementRef.current.src = '';
+      }
+      streamAdapterRef.current.release();
+      return;
+    }
+
+    let active = true;
+    const video = document.createElement('video');
+    video.autoplay = true;
+    video.muted = true;
+    video.loop = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    videoElementRef.current = video;
+    pushVideoDebug({
+      branch: 'video-element-created',
+      readyState: video.readyState,
+      note: '已创建 video 元素，开始初始化源',
+    }, { force: true });
+
+    const initVideo = async () => {
+      try {
+        if (videoExpression.sourceType === 'local') {
+          if (!videoExpression.localVideoUrl) {
+            pushVideoDebug({
+              branch: 'missing-local-url',
+              readyState: video.readyState,
+              note: '本地视频 URL 为空',
+            }, { force: true });
+            logVideoDebug('missing-local-url', '[Video] 本地视频 URL 为空，未开始初始化');
+            return;
+          }
+          video.src = videoExpression.localVideoUrl;
+          video.load();
+          pushVideoDebug({
+            branch: 'loading-local-video',
+            readyState: video.readyState,
+            note: '正在加载本地视频',
+          }, { force: true });
+        } else {
+          const existingStream = audioAnalyzer.getStream();
+          const { stream } = await streamAdapterRef.current.acquire(existingStream);
+          if (!active) return;
+          video.srcObject = stream;
+          pushVideoDebug({
+            branch: 'loading-screen-stream',
+            readyState: video.readyState,
+            note: '已挂接屏幕流，等待视频就绪',
+          }, { force: true });
+        }
+        await new Promise<void>((resolve, reject) => {
+          const handleReady = () => {
+            cleanup();
+            resolve();
+          };
+          const handleError = () => {
+            cleanup();
+            reject(new Error('视频资源加载失败'));
+          };
+          const cleanup = () => {
+            video.removeEventListener('loadeddata', handleReady);
+            video.removeEventListener('canplay', handleReady);
+            video.removeEventListener('error', handleError);
+          };
+          video.addEventListener('loadeddata', handleReady, { once: true });
+          video.addEventListener('canplay', handleReady, { once: true });
+          video.addEventListener('error', handleError, { once: true });
+        });
+        if (!active) return;
+        pushVideoDebug({
+          branch: 'video-ready',
+          readyState: video.readyState,
+          videoWidth: video.videoWidth,
+          videoHeight: video.videoHeight,
+          currentTime: video.currentTime,
+          note: '视频已就绪，准备播放',
+        }, { force: true });
+        await video.play();
+        pushVideoDebug({
+          branch: 'video-playing',
+          readyState: video.readyState,
+          videoWidth: video.videoWidth,
+          videoHeight: video.videoHeight,
+          currentTime: video.currentTime,
+          note: '视频播放中，等待 FrameProcessor 采样',
+        }, { force: true });
+      } catch (error) {
+        pushVideoDebug({
+          branch: 'video-init-error',
+          readyState: video.readyState,
+          note: error instanceof Error ? error.message : '视频初始化失败',
+        }, { force: true });
+        console.error('视频源初始化失败:', error);
+      }
+    };
+
+    initVideo();
+
+    return () => {
+      active = false;
+      if (videoElementRef.current) {
+        videoElementRef.current.pause();
+        videoElementRef.current.srcObject = null;
+      }
+      streamAdapterRef.current.release();
+      pushVideoDebug({
+        branch: 'video-cleanup',
+        readyState: -1,
+        videoWidth: 0,
+        videoHeight: 0,
+        currentTime: 0,
+        sampleCount: 0,
+        activeParticleCount: 0,
+        note: '视频资源已清理',
+      }, { force: true });
+    };
+  }, [isVideoMode, videoExpression.sourceType, videoExpression.localVideoUrl]);
 
   // Create text coordinates by drawing text to a hidden canvas and reading pixels
   const textCoordinates = useMemo(() => {
+    if (renderMode === 'video') {
+      return [];
+    }
+
     const canvas = document.createElement('canvas');
     canvas.width = particleConfig.canvasWidth;
     canvas.height = particleConfig.canvasHeight;
@@ -266,7 +501,7 @@ const ParticleSystem = () => {
 
     console.log(`文字 "${asrText}" 生成了 ${coords.length} 个粒子坐标`);
     return coords;
-  }, [asrText, particleConfig]);
+  }, [asrText, particleConfig, renderMode]);
 
   // Generate particles based on text coordinates
   const [positions, targetPositions, colors, sizes] = useMemo(() => {
@@ -344,6 +579,77 @@ const ParticleSystem = () => {
     return [positions, targetPositions, colors, sizes];
   }, [particleCount, textCoordinates, particleConfig]);
 
+  const [videoDebugPositions, videoDebugColors] = useMemo(() => {
+    return [
+      new Float32Array(particleCount * 3),
+      new Float32Array(particleCount * 3),
+    ];
+  }, [particleCount]);
+
+  fadeVideoParticlesRef.current = () => {
+    if (!pointsRef.current) return;
+    const colorAttr = pointsRef.current.geometry.attributes.customColor as THREE.BufferAttribute;
+    const sizeAttr = pointsRef.current.geometry.attributes.size as THREE.BufferAttribute;
+    const sizeArray = sizeAttr.array as Float32Array;
+
+    for (let i = 0; i < particleCount; i++) {
+      const dst = i * 3;
+      sizeArray[i] = THREE.MathUtils.lerp(sizeArray[i], 0, 0.35);
+      colors[dst] = THREE.MathUtils.lerp(colors[dst], 0, 0.35);
+      colors[dst + 1] = THREE.MathUtils.lerp(colors[dst + 1], 0, 0.35);
+      colors[dst + 2] = THREE.MathUtils.lerp(colors[dst + 2], 0, 0.35);
+    }
+
+    colorAttr.needsUpdate = true;
+    sizeAttr.needsUpdate = true;
+  };
+
+  function logVideoDebug(key: string, message: string, ...args: unknown[]) {
+    const now = performance.now();
+    const last = videoDebugRef.current;
+    if (last.key === key && now - last.time < 1000) {
+      return;
+    }
+    videoDebugRef.current = { key, time: now };
+    console.warn(message, ...args);
+  }
+
+  function pushVideoDebug(
+    patch: Partial<typeof videoDebugState>,
+    options?: { force?: boolean }
+  ) {
+    const prev = videoDebugStateRef.current;
+    const next = {
+      ...prev,
+      enabled: videoExpression.enabled,
+      renderMode,
+      isVideoMode,
+      sourceType: videoExpression.sourceType,
+      ...patch,
+    };
+    videoDebugStateRef.current = next;
+
+    const now = performance.now();
+    const importantChanged =
+      next.branch !== prev.branch ||
+      next.readyState !== prev.readyState ||
+      next.sampleCount !== prev.sampleCount ||
+      next.activeParticleCount !== prev.activeParticleCount ||
+      next.note !== prev.note ||
+      next.videoWidth !== prev.videoWidth ||
+      next.videoHeight !== prev.videoHeight;
+
+    if (options?.force || importantChanged || now - debugUiFlushRef.current > 120) {
+      debugUiFlushRef.current = now;
+      setVideoDebugState(next);
+    }
+  }
+
+  function hashFloat(index: number, salt: number) {
+    const x = Math.sin(index * 12.9898 + salt * 78.233) * 43758.5453;
+    return x - Math.floor(x);
+  }
+
   // Initial geometry setup
   useEffect(() => {
     if (pointsRef.current) {
@@ -354,33 +660,194 @@ const ParticleSystem = () => {
   }, [colors, sizes]);
 
   useFrame((state) => {
+    if (!pointsRef.current || !frameProcessorRef.current || !isVideoMode) {
+      return;
+    }
+
+    if (!videoElementRef.current) {
+      pushVideoDebug({
+        branch: 'missing-video-element',
+        readyState: -1,
+        sampleCount: 0,
+        activeParticleCount: 0,
+        note: 'videoElementRef 为空',
+      });
+      logVideoDebug('missing-video-element', '[Video] videoElementRef 为空');
+      fadeVideoParticlesRef.current();
+      if (videoDebugPointsRef.current) {
+        videoDebugPointsRef.current.geometry.setDrawRange(0, 0);
+      }
+      return;
+    }
+
+    if (videoElementRef.current.readyState < 2) {
+      pushVideoDebug({
+        branch: 'waiting-video-ready',
+        readyState: videoElementRef.current.readyState,
+        videoWidth: videoElementRef.current.videoWidth,
+        videoHeight: videoElementRef.current.videoHeight,
+        currentTime: videoElementRef.current.currentTime,
+        sampleCount: 0,
+        activeParticleCount: 0,
+        note: '视频元素存在，但还没达到可采样状态',
+      });
+      logVideoDebug(
+        `not-ready-${videoElementRef.current.readyState}`,
+        '[Video] 视频未就绪, readyState =',
+        videoElementRef.current.readyState
+      );
+      fadeVideoParticlesRef.current();
+      if (videoDebugPointsRef.current) {
+        videoDebugPointsRef.current.geometry.setDrawRange(0, 0);
+      }
+      return;
+    }
+    const now = state.clock.getElapsedTime();
+    if (now - lastVideoSampleRef.current < 1 / 24) return;
+    lastVideoSampleRef.current = now;
+
+    const result = frameProcessorRef.current.process(videoElementRef.current, renderMode);
+    const colorAttr = pointsRef.current.geometry.attributes.customColor as THREE.BufferAttribute;
+    const sizeAttr = pointsRef.current.geometry.attributes.size as THREE.BufferAttribute;
+    const sizeArray = sizeAttr.array as Float32Array;
+    if (result.count <= 0) {
+      pushVideoDebug({
+        branch: 'empty-frame-result',
+        readyState: videoElementRef.current.readyState,
+        videoWidth: videoElementRef.current.videoWidth,
+        videoHeight: videoElementRef.current.videoHeight,
+        currentTime: videoElementRef.current.currentTime,
+        sampleCount: result.count,
+        activeParticleCount: 0,
+        note: 'FrameProcessor 已运行，但当前帧没有采样点',
+      });
+      logVideoDebug('empty-frame-result', '[Video] FrameProcessor 返回 0 个采样点');
+      fadeVideoParticlesRef.current();
+      if (videoDebugPointsRef.current) {
+        videoDebugPointsRef.current.geometry.setDrawRange(0, 0);
+      }
+      return;
+    }
+    logVideoDebug('frame-result-ok', '[Video] 采样点数:', result.count);
+
+    const activeParticleCount = Math.min(particleCount, result.count);
+    const blend = renderMode === 'video' ? 0.82 : 0.4;
+    const flowMomentum = flowMomentumRef.current;
+
+    for (let i = 0; i < particleCount; i++) {
+      const dst = i * 3;
+      const vf = i * 2;
+      if (i < activeParticleCount) {
+        const s = i;
+        const src = s * 3;
+        flowMomentum[vf] *= 0.75;
+        flowMomentum[vf + 1] *= 0.75;
+
+        videoTargetPositionsRef.current[dst] = THREE.MathUtils.lerp(
+          videoTargetPositionsRef.current[dst],
+          result.positions[src],
+          blend
+        );
+        videoTargetPositionsRef.current[dst + 1] = THREE.MathUtils.lerp(
+          videoTargetPositionsRef.current[dst + 1],
+          result.positions[src + 1],
+          blend
+        );
+        videoTargetPositionsRef.current[dst + 2] = THREE.MathUtils.lerp(
+          videoTargetPositionsRef.current[dst + 2],
+          result.positions[src + 2],
+          blend
+        );
+
+        colors[dst] = THREE.MathUtils.lerp(colors[dst], result.colors[src], 0.25);
+        colors[dst + 1] = THREE.MathUtils.lerp(colors[dst + 1], result.colors[src + 1], 0.25);
+        colors[dst + 2] = THREE.MathUtils.lerp(colors[dst + 2], result.colors[src + 2], 0.25);
+        const luminance = result.colors[src] * 0.2126 + result.colors[src + 1] * 0.7152 + result.colors[src + 2] * 0.0722;
+        const targetSize = 0.03 + luminance * 0.16;
+        sizeArray[i] = THREE.MathUtils.lerp(sizeArray[i], targetSize, 0.35);
+        continue;
+      }
+
+      flowMomentum[vf] *= 0.7;
+      flowMomentum[vf + 1] *= 0.7;
+      colors[dst] = THREE.MathUtils.lerp(colors[dst], 0, 0.28);
+      colors[dst + 1] = THREE.MathUtils.lerp(colors[dst + 1], 0, 0.28);
+      colors[dst + 2] = THREE.MathUtils.lerp(colors[dst + 2], 0, 0.28);
+      sizeArray[i] = THREE.MathUtils.lerp(sizeArray[i], 0, 0.3);
+    }
+    colorAttr.needsUpdate = true;
+    sizeAttr.needsUpdate = true;
+
+    if (videoDebugPointsRef.current) {
+      const debugGeometry = videoDebugPointsRef.current.geometry;
+      const debugPositionAttr = debugGeometry.attributes.position as THREE.BufferAttribute;
+      const debugColorAttr = debugGeometry.attributes.color as THREE.BufferAttribute;
+
+      for (let i = 0; i < activeParticleCount; i++) {
+        const src = i * 3;
+        videoDebugPositions[src] = result.positions[src];
+        videoDebugPositions[src + 1] = result.positions[src + 1];
+        videoDebugPositions[src + 2] = result.positions[src + 2];
+        videoDebugColors[src] = result.colors[src];
+        videoDebugColors[src + 1] = result.colors[src + 1];
+        videoDebugColors[src + 2] = result.colors[src + 2];
+      }
+
+      debugGeometry.setDrawRange(0, activeParticleCount);
+      debugPositionAttr.needsUpdate = true;
+      debugColorAttr.needsUpdate = true;
+    }
+
+    pushVideoDebug({
+      branch: 'frame-mapped',
+      readyState: videoElementRef.current.readyState,
+      videoWidth: videoElementRef.current.videoWidth,
+      videoHeight: videoElementRef.current.videoHeight,
+      currentTime: videoElementRef.current.currentTime,
+      sampleCount: result.count,
+      activeParticleCount,
+      note: '视频采样点已写入主粒子目标与独立调试点层',
+    });
+  });
+
+  useFrame((state) => {
     if (!materialRef.current || !pointsRef.current) return;
 
-    const targetColor = new THREE.Color(emotionConfig.color);
-    materialRef.current.uniforms.uColor.value.lerp(targetColor, 0.05);
+    const targetColor = new THREE.Color(isVideoMode ? '#ffffff' : emotionConfig.color);
+    materialRef.current.uniforms.uColor.value.lerp(targetColor, isVideoMode ? 0.12 : 0.05);
+    materialRef.current.blending = isVideoMode ? THREE.NormalBlending : THREE.AdditiveBlending;
+    materialRef.current.uniforms.uVideoMode.value = isVideoMode ? 1.0 : 0.0;
 
+    const targetNoise = isVideoMode ? 0.02 : emotionConfig.noiseScale;
     const curNoise = materialRef.current.uniforms.uNoiseScale.value;
-    materialRef.current.uniforms.uNoiseScale.value = THREE.MathUtils.lerp(curNoise, emotionConfig.noiseScale, 0.05);
+    materialRef.current.uniforms.uNoiseScale.value = THREE.MathUtils.lerp(curNoise, targetNoise, isVideoMode ? 0.2 : 0.05);
 
+    const targetDisp = isVideoMode ? 0.0 : emotionConfig.displacement;
     const curDisp = materialRef.current.uniforms.uDisplacementScale.value;
-    materialRef.current.uniforms.uDisplacementScale.value = THREE.MathUtils.lerp(curDisp, emotionConfig.displacement, 0.05);
+    materialRef.current.uniforms.uDisplacementScale.value = THREE.MathUtils.lerp(curDisp, targetDisp, isVideoMode ? 0.2 : 0.05);
 
+    const targetShape = isVideoMode ? 0.0 : emotionConfig.shape;
     const curShape = materialRef.current.uniforms.uShape.value;
-    materialRef.current.uniforms.uShape.value = THREE.MathUtils.lerp(curShape, emotionConfig.shape, 0.1);
+    materialRef.current.uniforms.uShape.value = THREE.MathUtils.lerp(curShape, targetShape, isVideoMode ? 0.22 : 0.1);
 
     const mouseX = (state.pointer.x * state.viewport.width) / 2;
     const mouseY = (state.pointer.y * state.viewport.height) / 2;
     materialRef.current.uniforms.uMouse.value.lerp(new THREE.Vector3(mouseX, mouseY, 0), 0.1);
 
-    materialRef.current.uniforms.uTime.value += emotionConfig.speed * 0.02;
+    materialRef.current.uniforms.uTime.value += (isVideoMode ? 0.18 : emotionConfig.speed) * 0.02;
 
-    pointsRef.current.rotation.y = Math.sin(state.clock.elapsedTime * emotionConfig.speed * 0.1) * 0.2 * (particleConfig.rotationSpeed / 0.05);
-    pointsRef.current.rotation.x = Math.sin(state.clock.elapsedTime * emotionConfig.speed * 0.15) * 0.1 * (particleConfig.rotationSpeed / 0.05);
+    if (isVideoMode) {
+      pointsRef.current.rotation.y = THREE.MathUtils.lerp(pointsRef.current.rotation.y, 0, 0.08);
+      pointsRef.current.rotation.x = THREE.MathUtils.lerp(pointsRef.current.rotation.x, 0, 0.08);
+    } else {
+      pointsRef.current.rotation.y = Math.sin(state.clock.elapsedTime * emotionConfig.speed * 0.1) * 0.2 * (particleConfig.rotationSpeed / 0.05);
+      pointsRef.current.rotation.x = Math.sin(state.clock.elapsedTime * emotionConfig.speed * 0.15) * 0.1 * (particleConfig.rotationSpeed / 0.05);
+    }
 
     materialRef.current.uniforms.uOpacity.value = particleConfig.particleOpacity;
 
     // Get Audio Data
-    if (audioSource !== 'none' || isMusicPlaying) {
+    if (!isVideoMode && (audioSource !== 'none' || isMusicPlaying)) {
       const audioData = audioAnalyzer.getFrequencyData();
       const curAudio = materialRef.current.uniforms.uAudioData.value;
       materialRef.current.uniforms.uAudioData.value = THREE.MathUtils.lerp(curAudio, audioData, 0.2);
@@ -395,10 +862,11 @@ const ParticleSystem = () => {
     if (!pointsRef.current) return;
 
     const currentPositions = pointsRef.current.geometry.attributes.position.array as Float32Array;
+    const target = isVideoMode ? videoTargetPositionsRef.current : targetPositions;
     let needsUpdate = false;
 
     for (let i = 0; i < particleCount * 3; i++) {
-      const diff = targetPositions[i] - currentPositions[i];
+      const diff = target[i] - currentPositions[i];
       if (Math.abs(diff) > 0.001) {
         currentPositions[i] += diff * particleConfig.transitionSpeed;
         needsUpdate = true;
@@ -410,27 +878,88 @@ const ParticleSystem = () => {
     }
   });
 
+  const shouldShowVideoDebug = videoExpression.enabled || renderMode !== 'text';
+
   return (
-    <points ref={pointsRef}>
-      <bufferGeometry>
-        <bufferAttribute attach="attributes-position" count={particleCount} array={positions} itemSize={3} />
-        <bufferAttribute attach="attributes-customColor" count={particleCount} array={colors} itemSize={3} />
-        <bufferAttribute attach="attributes-size" count={particleCount} array={sizes} itemSize={1} />
-      </bufferGeometry>
-      <primitive object={materialRef.current} attach="material" />
-    </points>
+    <>
+      <points ref={pointsRef}>
+        <bufferGeometry>
+          <bufferAttribute attach="attributes-position" count={particleCount} array={positions} itemSize={3} />
+          <bufferAttribute attach="attributes-customColor" count={particleCount} array={colors} itemSize={3} />
+          <bufferAttribute attach="attributes-size" count={particleCount} array={sizes} itemSize={1} />
+        </bufferGeometry>
+        <primitive object={materialRef.current} attach="material" />
+      </points>
+
+      <points ref={videoDebugPointsRef} visible={isVideoMode} renderOrder={2}>
+        <bufferGeometry>
+          <bufferAttribute attach="attributes-position" count={particleCount} array={videoDebugPositions} itemSize={3} />
+          <bufferAttribute attach="attributes-color" count={particleCount} array={videoDebugColors} itemSize={3} />
+        </bufferGeometry>
+        <pointsMaterial
+          size={Math.max(0.03, videoExpression.pointSize * 0.85)}
+          vertexColors
+          transparent
+          opacity={0.72}
+          depthWrite={false}
+          depthTest={false}
+          blending={THREE.NormalBlending}
+        />
+      </points>
+
+      {shouldShowVideoDebug && (
+        <Html fullscreen>
+          <div
+            style={{
+              position: 'absolute',
+              top: 16,
+              left: 16,
+              pointerEvents: 'none',
+              background: 'rgba(0, 0, 0, 0.72)',
+              color: '#e6f1ff',
+              border: '1px solid rgba(120, 180, 255, 0.35)',
+              borderRadius: 8,
+              padding: '10px 12px',
+              fontFamily: 'Consolas, Monaco, monospace',
+              fontSize: 12,
+              lineHeight: 1.5,
+              minWidth: 280,
+              whiteSpace: 'pre-line',
+            }}
+          >
+            {[
+              `Video Debug`,
+              `enabled: ${String(videoDebugState.enabled)}`,
+              `renderMode: ${videoDebugState.renderMode}`,
+              `isVideoMode: ${String(videoDebugState.isVideoMode)}`,
+              `sourceType: ${videoDebugState.sourceType}`,
+              `branch: ${videoDebugState.branch}`,
+              `readyState: ${videoDebugState.readyState}`,
+              `videoSize: ${videoDebugState.videoWidth} x ${videoDebugState.videoHeight}`,
+              `currentTime: ${videoDebugState.currentTime.toFixed(2)}`,
+              `sampleCount: ${videoDebugState.sampleCount}`,
+              `activeParticles: ${videoDebugState.activeParticleCount}`,
+              `note: ${videoDebugState.note}`,
+            ].join('\n')}
+          </div>
+        </Html>
+      )}
+    </>
   );
 };
 
 // Bloom 组件 - 使用粒子配置中的参数（实时响应参数面板）
 const BloomEffect = () => {
   const particleConfig = useParticleConfigStore();
+  const renderMode = useRenderModeStore(state => state.renderMode);
+  const videoEnabled = useVideoExpressionStore(state => state.enabled);
+  const isVideoMode = videoEnabled && renderMode !== 'text';
   return (
     <Bloom
-      luminanceThreshold={particleConfig.bloomThreshold}
+      luminanceThreshold={isVideoMode ? 0.9 : particleConfig.bloomThreshold}
       luminanceSmoothing={particleConfig.bloomSmoothing}
       height={particleConfig.bloomHeight}
-      intensity={particleConfig.bloomIntensity}
+      intensity={isVideoMode ? Math.min(0.15, particleConfig.bloomIntensity * 0.15) : particleConfig.bloomIntensity}
     />
   );
 };
