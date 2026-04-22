@@ -26,7 +26,11 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
     uOpacity: { value: 0.8 },
     uMouse: { value: new THREE.Vector3(0, 0, 0) },
     uShape: { value: 0.0 },
-    uVideoMode: { value: 0.0 }
+    uVideoMode: { value: 0.0 },
+    uVideoReady: { value: 0.0 },
+    uVideoTexture: { value: null as THREE.Texture | null },
+    uVideoTexel: { value: new THREE.Vector2(1 / 512, 1 / 512) },
+    uVideoAspect: { value: 1.0 },
   },
   vertexShader: `
     uniform float uTime;
@@ -36,11 +40,18 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
     uniform vec3 uMouse;
     uniform float uShape;
     uniform float uVideoMode;
+    uniform float uVideoReady;
+    uniform sampler2D uVideoTexture;
+    uniform vec2 uVideoTexel;
+    uniform float uVideoAspect;
 
     attribute float size;
     attribute vec3 customColor;
+    attribute vec2 videoUv;
+    attribute float videoSeed;
 
     varying vec3 vColor;
+    varying float vVideoMask;
     
     // Simplex 3D Noise 
     vec4 permute(vec4 x){return mod(((x*34.0)+1.0)*x, 289.0);}
@@ -116,6 +127,7 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
 
     void main() {
       vColor = customColor;
+      vVideoMask = 1.0;
       
       vec3 dir = normalize(position);
       vec3 newPosition = position;
@@ -163,18 +175,54 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
       // Apply Mouse Repulsion globally
       newPosition += mouseDir * repulsion * 1.5 * (1.0 - uVideoMode);
 
+      if (uVideoMode > 0.5 && uVideoReady > 0.5) {
+        vec2 uv = vec2(videoUv.x, 1.0 - videoUv.y);
+        vec2 sampleOffset = vec2((videoSeed - 0.5) * uVideoTexel.x, (fract(videoSeed * 17.13) - 0.5) * uVideoTexel.y);
+        vec3 c0 = texture2D(uVideoTexture, uv).rgb;
+        vec3 c1 = texture2D(uVideoTexture, uv + sampleOffset).rgb;
+        vec3 c2 = texture2D(uVideoTexture, uv + vec2(-sampleOffset.y, sampleOffset.x)).rgb;
+        vec3 videoColor = c0 * 0.58 + c1 * 0.26 + c2 * 0.16;
+        vec3 toneCompressed = videoColor / (videoColor + vec3(0.62));
+        videoColor = mix(videoColor, toneCompressed, 0.72);
+        float luma = dot(videoColor, vec3(0.2126, 0.7152, 0.0722));
+
+        float left = texture2D(uVideoTexture, uv - vec2(uVideoTexel.x, 0.0)).r;
+        float right = texture2D(uVideoTexture, uv + vec2(uVideoTexel.x, 0.0)).r;
+        float up = texture2D(uVideoTexture, uv - vec2(0.0, uVideoTexel.y)).r;
+        float down = texture2D(uVideoTexture, uv + vec2(0.0, uVideoTexel.y)).r;
+        float edge = clamp((abs(right - left) + abs(down - up)) * 1.6, 0.0, 1.0);
+
+        float brightMask = smoothstep(0.1, 0.9, luma);
+        float edgeMask = smoothstep(0.035, 0.72, edge);
+        float foregroundMask = smoothstep(0.12, 0.88, luma * 0.72 + edge * 0.95);
+        vVideoMask = clamp(max(foregroundMask, max(brightMask * 0.86, edgeMask * 0.98)), 0.0, 1.0);
+
+        vec2 centered = (videoUv - vec2(0.5)) * 2.0;
+        float zDepth = (1.0 - luma) * 0.92 - edge * 0.32 + (videoSeed - 0.5) * 0.18;
+        vec3 videoPosition = vec3(centered.x * uVideoAspect * 3.7, -centered.y * 3.7, zDepth);
+        newPosition = mix(position, videoPosition, 0.96);
+        vColor = videoColor;
+      }
+
       vec4 mvPosition = modelViewMatrix * vec4(newPosition, 1.0);
       gl_Position = projectionMatrix * mvPosition;
       
       // Dynamic point size emphasizing distance, audio, and mouse interaction
-      gl_PointSize = size * (15.0 / -mvPosition.z) * (1.0 + audioEffect * 0.2 + repulsion * 2.0);
+      float pointScale = 1.0 + audioEffect * 0.2 + repulsion * 2.0;
+      if (uVideoMode > 0.5 && uVideoReady > 0.5) {
+        float sizeMask = clamp(edge * 0.86 + (1.0 - luma) * 0.2 + vVideoMask * 0.26, 0.0, 1.0);
+        pointScale = 0.82 + sizeMask * 0.96;
+      }
+      gl_PointSize = size * (15.0 / -mvPosition.z) * pointScale;
     }
   `,
   fragmentShader: `
     uniform vec3 uColor;
     uniform float uOpacity;
+    uniform float uVideoMode;
 
     varying vec3 vColor;
+    varying float vVideoMask;
 
     void main() {
       // Extremely sharp, tiny dot
@@ -185,9 +233,12 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
       float alpha = 1.0 - smoothstep(0.4, 0.5, distanceToCenter);
       
       // Blend base color with vertex specific color (same as original)
-      vec3 finalColor = mix(uColor, vColor, 0.7);
-      
-      gl_FragColor = vec4(finalColor, alpha * uOpacity);
+      vec3 finalColor = mix(uColor, vColor, mix(0.7, 1.0, uVideoMode));
+      float mask = mix(1.0, vVideoMask, uVideoMode);
+      float finalAlpha = alpha * uOpacity * pow(mask, mix(1.0, 1.2, uVideoMode));
+      if (finalAlpha < 0.03) discard;
+
+      gl_FragColor = vec4(finalColor, finalAlpha);
     }
   `,
   transparent: true,
@@ -215,8 +266,10 @@ const ParticleSystem = () => {
   // 使用粒子配置中的粒子数量（实时响应）
   const particleCount = particleConfig.particleCount;
   const isVideoMode = videoExpression.enabled && renderMode !== 'text';
+  const useGpuVideoPipeline = isVideoMode;
   const streamAdapterRef = useRef(new VideoStreamAdapter());
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
+  const videoTextureRef = useRef<THREE.VideoTexture | null>(null);
   const lastVideoSampleRef = useRef(0);
   const flowMomentumRef = useRef<Float32Array>(new Float32Array(particleCount * 2));
   const videoTargetPositionsRef = useRef<Float32Array>(new Float32Array(particleCount * 3));
@@ -320,6 +373,12 @@ const ParticleSystem = () => {
         videoElementRef.current.srcObject = null;
         videoElementRef.current.src = '';
       }
+      if (videoTextureRef.current) {
+        videoTextureRef.current.dispose();
+        videoTextureRef.current = null;
+      }
+      materialRef.current.uniforms.uVideoTexture.value = null;
+      materialRef.current.uniforms.uVideoReady.value = 0.0;
       streamAdapterRef.current.release();
       return;
     }
@@ -395,6 +454,21 @@ const ParticleSystem = () => {
           currentTime: video.currentTime,
           note: '视频已就绪，准备播放',
         }, { force: true });
+
+        if (videoTextureRef.current) {
+          videoTextureRef.current.dispose();
+        }
+        const videoTexture = new THREE.VideoTexture(video);
+        videoTexture.minFilter = THREE.LinearFilter;
+        videoTexture.magFilter = THREE.LinearFilter;
+        videoTexture.generateMipmaps = false;
+        videoTexture.colorSpace = THREE.SRGBColorSpace;
+        videoTextureRef.current = videoTexture;
+        materialRef.current.uniforms.uVideoTexture.value = videoTexture;
+        materialRef.current.uniforms.uVideoTexel.value.set(1 / Math.max(1, video.videoWidth), 1 / Math.max(1, video.videoHeight));
+        materialRef.current.uniforms.uVideoAspect.value = video.videoWidth > 0 && video.videoHeight > 0 ? video.videoWidth / video.videoHeight : 1.0;
+        materialRef.current.uniforms.uVideoReady.value = 1.0;
+
         await video.play();
         pushVideoDebug({
           branch: 'video-playing',
@@ -422,6 +496,12 @@ const ParticleSystem = () => {
         videoElementRef.current.pause();
         videoElementRef.current.srcObject = null;
       }
+      if (videoTextureRef.current) {
+        videoTextureRef.current.dispose();
+        videoTextureRef.current = null;
+      }
+      materialRef.current.uniforms.uVideoTexture.value = null;
+      materialRef.current.uniforms.uVideoReady.value = 0.0;
       streamAdapterRef.current.release();
       pushVideoDebug({
         branch: 'video-cleanup',
@@ -586,6 +666,26 @@ const ParticleSystem = () => {
     ];
   }, [particleCount]);
 
+  const [videoUvs, videoSeeds] = useMemo(() => {
+    const uvs = new Float32Array(particleCount * 2);
+    const seeds = new Float32Array(particleCount);
+
+    for (let i = 0; i < particleCount; i++) {
+      const h1 = halton(i + 1, 2);
+      const h2 = halton(i + 1, 3);
+      const jitterX = (hashFloat(i, 1.73) - 0.5) * 0.012;
+      const jitterY = (hashFloat(i, 9.41) - 0.5) * 0.012;
+      const u = THREE.MathUtils.clamp(h1 + jitterX, 0, 1);
+      const v = THREE.MathUtils.clamp(h2 + jitterY, 0, 1);
+      const uvIdx = i * 2;
+      uvs[uvIdx] = u;
+      uvs[uvIdx + 1] = v;
+      seeds[i] = hashFloat(i, 37.2);
+    }
+
+    return [uvs, seeds];
+  }, [particleCount]);
+
   fadeVideoParticlesRef.current = () => {
     if (!pointsRef.current) return;
     const colorAttr = pointsRef.current.geometry.attributes.customColor as THREE.BufferAttribute;
@@ -650,14 +750,28 @@ const ParticleSystem = () => {
     return x - Math.floor(x);
   }
 
+  function halton(index: number, base: number) {
+    let result = 0;
+    let f = 1 / base;
+    let i = index;
+    while (i > 0) {
+      result += f * (i % base);
+      i = Math.floor(i / base);
+      f /= base;
+    }
+    return result;
+  }
+
   // Initial geometry setup
   useEffect(() => {
     if (pointsRef.current) {
       pointsRef.current.geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
       pointsRef.current.geometry.setAttribute('customColor', new THREE.BufferAttribute(colors, 3));
       pointsRef.current.geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+      pointsRef.current.geometry.setAttribute('videoUv', new THREE.BufferAttribute(videoUvs, 2));
+      pointsRef.current.geometry.setAttribute('videoSeed', new THREE.BufferAttribute(videoSeeds, 1));
     }
-  }, [colors, sizes]);
+  }, [colors, sizes, videoSeeds, videoUvs]);
 
   useFrame((state) => {
     if (!pointsRef.current || !frameProcessorRef.current || !isVideoMode) {
@@ -665,6 +779,7 @@ const ParticleSystem = () => {
     }
 
     if (!videoElementRef.current) {
+      materialRef.current.uniforms.uVideoReady.value = 0.0;
       pushVideoDebug({
         branch: 'missing-video-element',
         readyState: -1,
@@ -681,6 +796,7 @@ const ParticleSystem = () => {
     }
 
     if (videoElementRef.current.readyState < 2) {
+      materialRef.current.uniforms.uVideoReady.value = 0.0;
       pushVideoDebug({
         branch: 'waiting-video-ready',
         readyState: videoElementRef.current.readyState,
@@ -702,6 +818,25 @@ const ParticleSystem = () => {
       }
       return;
     }
+
+    if (useGpuVideoPipeline) {
+      materialRef.current.uniforms.uVideoReady.value = 1.0;
+      if (videoDebugPointsRef.current) {
+        videoDebugPointsRef.current.geometry.setDrawRange(0, 0);
+      }
+      pushVideoDebug({
+        branch: 'gpu-video-mapped',
+        readyState: videoElementRef.current.readyState,
+        videoWidth: videoElementRef.current.videoWidth,
+        videoHeight: videoElementRef.current.videoHeight,
+        currentTime: videoElementRef.current.currentTime,
+        sampleCount: particleCount,
+        activeParticleCount: particleCount,
+        note: 'GPU shader 直接采样视频纹理',
+      });
+      return;
+    }
+
     const now = state.clock.getElapsedTime();
     if (now - lastVideoSampleRef.current < 1 / 24) return;
     lastVideoSampleRef.current = now;
@@ -817,6 +952,14 @@ const ParticleSystem = () => {
     materialRef.current.uniforms.uColor.value.lerp(targetColor, isVideoMode ? 0.12 : 0.05);
     materialRef.current.blending = isVideoMode ? THREE.NormalBlending : THREE.AdditiveBlending;
     materialRef.current.uniforms.uVideoMode.value = isVideoMode ? 1.0 : 0.0;
+    materialRef.current.uniforms.uVideoReady.value =
+      isVideoMode && !!videoTextureRef.current && (videoElementRef.current?.readyState ?? 0) >= 2 ? 1.0 : 0.0;
+    if (isVideoMode && videoElementRef.current) {
+      materialRef.current.uniforms.uVideoAspect.value =
+        videoElementRef.current.videoWidth > 0 && videoElementRef.current.videoHeight > 0
+          ? videoElementRef.current.videoWidth / videoElementRef.current.videoHeight
+          : 1.0;
+    }
 
     const targetNoise = isVideoMode ? 0.02 : emotionConfig.noiseScale;
     const curNoise = materialRef.current.uniforms.uNoiseScale.value;
@@ -860,6 +1003,7 @@ const ParticleSystem = () => {
   // Streaming transition logic
   useFrame(() => {
     if (!pointsRef.current) return;
+    if (isVideoMode && useGpuVideoPipeline) return;
 
     const currentPositions = pointsRef.current.geometry.attributes.position.array as Float32Array;
     const target = isVideoMode ? videoTargetPositionsRef.current : targetPositions;
@@ -887,11 +1031,13 @@ const ParticleSystem = () => {
           <bufferAttribute attach="attributes-position" count={particleCount} array={positions} itemSize={3} />
           <bufferAttribute attach="attributes-customColor" count={particleCount} array={colors} itemSize={3} />
           <bufferAttribute attach="attributes-size" count={particleCount} array={sizes} itemSize={1} />
+          <bufferAttribute attach="attributes-videoUv" count={particleCount} array={videoUvs} itemSize={2} />
+          <bufferAttribute attach="attributes-videoSeed" count={particleCount} array={videoSeeds} itemSize={1} />
         </bufferGeometry>
         <primitive object={materialRef.current} attach="material" />
       </points>
 
-      <points ref={videoDebugPointsRef} visible={isVideoMode} renderOrder={2}>
+      <points ref={videoDebugPointsRef} visible={isVideoMode && !useGpuVideoPipeline} renderOrder={2}>
         <bufferGeometry>
           <bufferAttribute attach="attributes-position" count={particleCount} array={videoDebugPositions} itemSize={3} />
           <bufferAttribute attach="attributes-color" count={particleCount} array={videoDebugColors} itemSize={3} />
@@ -959,7 +1105,7 @@ const BloomEffect = () => {
       luminanceThreshold={isVideoMode ? 0.9 : particleConfig.bloomThreshold}
       luminanceSmoothing={particleConfig.bloomSmoothing}
       height={particleConfig.bloomHeight}
-      intensity={isVideoMode ? Math.min(0.15, particleConfig.bloomIntensity * 0.15) : particleConfig.bloomIntensity}
+      intensity={isVideoMode ? Math.min(0.08, particleConfig.bloomIntensity * 0.1) : particleConfig.bloomIntensity}
     />
   );
 };
