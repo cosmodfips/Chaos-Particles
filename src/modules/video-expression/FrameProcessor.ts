@@ -190,8 +190,14 @@ export class FrameProcessor {
     const binCount = binsX * binsY;
     const topKBright = 8;
     const topKEdge = 7;
+    const topKContour = 7;
     const topKDark = 6;
-    const edgeThreshold = Math.max(0.06, binaryThreshold * 0.32);
+    const edgeThreshold = THREE.MathUtils.clamp(
+      Math.max(0.05, binaryThreshold * (0.22 + this.config.edgeThreshold * 0.78)),
+      0.05,
+      0.92
+    );
+    const contourThreshold = THREE.MathUtils.clamp(edgeThreshold * 0.62, 0.03, 0.56);
     const darkThreshold = Math.max(0.08, binaryThreshold * 0.82);
     const fallbackThreshold = Math.max(0.12, binaryThreshold * 0.72);
 
@@ -199,6 +205,8 @@ export class FrameProcessor {
     const topBrightScoreByBin = new Float32Array(binCount * topKBright);
     const topEdgeIndexByBin = new Int32Array(binCount * topKEdge);
     const topEdgeScoreByBin = new Float32Array(binCount * topKEdge);
+    const topContourIndexByBin = new Int32Array(binCount * topKContour);
+    const topContourScoreByBin = new Float32Array(binCount * topKContour);
     const topDarkIndexByBin = new Int32Array(binCount * topKDark);
     const topDarkScoreByBin = new Float32Array(binCount * topKDark);
 
@@ -207,10 +215,12 @@ export class FrameProcessor {
     const blockSampleCount = new Uint16Array(binCount);
     const blockBrightCount = new Uint16Array(binCount);
     const blockEdgeCount = new Uint16Array(binCount);
+    const blockContourCount = new Uint16Array(binCount);
     const blockDarkCount = new Uint16Array(binCount);
 
     topBrightIndexByBin.fill(-1);
     topEdgeIndexByBin.fill(-1);
+    topContourIndexByBin.fill(-1);
     topDarkIndexByBin.fill(-1);
     bestLumaIndexByBin.fill(-1);
 
@@ -246,6 +256,7 @@ export class FrameProcessor {
           const b = by * binsX + bx;
           const baseBright = b * topKBright;
           const baseEdge = b * topKEdge;
+          const baseContour = b * topKContour;
           const baseDark = b * topKDark;
 
           blockSampleCount[b]++;
@@ -261,11 +272,16 @@ export class FrameProcessor {
           const down = Math.min(this.frameBottom - 1, y + 1);
           const gx = Math.abs(this.smoothLuma[y * width + right] - this.smoothLuma[y * width + left]);
           const gy = Math.abs(this.smoothLuma[down * width + x] - this.smoothLuma[up * width + x]);
-          const edgeScore = Math.min(1, (gx + gy) * 1.25);
+          const gradient = Math.min(1, (gx + gy) * 1.25);
+          const compressedEdge = THREE.MathUtils.smoothstep(gradient, contourThreshold, 1.0);
+          const contourScore = Math.pow(compressedEdge, 1.55);
 
-          if (edgeScore >= edgeThreshold) {
+          if (gradient >= edgeThreshold) {
             blockEdgeCount[b]++;
-            insertTopK(edgeScore, i, topEdgeScoreByBin, topEdgeIndexByBin, baseEdge, topKEdge);
+            insertTopK(gradient, i, topEdgeScoreByBin, topEdgeIndexByBin, baseEdge, topKEdge);
+          } else if (contourScore >= 0.08) {
+            blockContourCount[b]++;
+            insertTopK(contourScore, i, topContourScoreByBin, topContourIndexByBin, baseContour, topKContour);
           }
 
           if (luma >= binaryThreshold) {
@@ -284,9 +300,10 @@ export class FrameProcessor {
     scanPass(detailStep, 0, 0);
     scanPass(fillStep, Math.floor(fillStep / 2), Math.floor(fillStep / 2));
 
-    type LayerType = 'edge' | 'bright' | 'dark';
-    type LayerCandidate = { index: number; score: number; layer: LayerType };
+    type LayerType = 'edge' | 'contour' | 'bright' | 'dark';
+    type LayerCandidate = { index: number; score: number; layer: LayerType; stack: number };
     const edgeCandidates: LayerCandidate[] = [];
+    const contourCandidates: LayerCandidate[] = [];
     const brightCandidates: LayerCandidate[] = [];
     const darkCandidates: LayerCandidate[] = [];
 
@@ -295,11 +312,14 @@ export class FrameProcessor {
       if (samples === 0) continue;
 
       const edgeRatio = blockEdgeCount[b] / samples;
+      const contourRatio = blockContourCount[b] / samples;
       const brightRatio = blockBrightCount[b] / samples;
       const darkRatio = blockDarkCount[b] / samples;
 
       const edgeQuota =
         edgeRatio <= 0 ? 0 : Math.max(1, Math.min(topKEdge, Math.ceil(edgeRatio * topKEdge * 1.6)));
+      const contourQuota =
+        contourRatio <= 0 ? 0 : Math.max(1, Math.min(topKContour, Math.ceil(contourRatio * topKContour * 1.45)));
       const brightQuota =
         brightRatio <= 0 ? 0 : Math.max(1, Math.min(topKBright, Math.ceil(brightRatio * topKBright * 1.35)));
       const darkQuota =
@@ -309,7 +329,14 @@ export class FrameProcessor {
       for (let k = 0; k < edgeQuota; k++) {
         const index = topEdgeIndexByBin[edgeBase + k];
         if (index === -1) continue;
-        edgeCandidates.push({ index, score: topEdgeScoreByBin[edgeBase + k], layer: 'edge' });
+        edgeCandidates.push({ index, score: topEdgeScoreByBin[edgeBase + k], layer: 'edge', stack: 0 });
+      }
+
+      const contourBase = b * topKContour;
+      for (let k = 0; k < contourQuota; k++) {
+        const index = topContourIndexByBin[contourBase + k];
+        if (index === -1) continue;
+        contourCandidates.push({ index, score: topContourScoreByBin[contourBase + k], layer: 'contour', stack: 0 });
       }
 
       const brightBase = b * topKBright;
@@ -317,30 +344,33 @@ export class FrameProcessor {
       for (let k = 0; k < brightQuota; k++) {
         const index = topBrightIndexByBin[brightBase + k];
         if (index === -1) continue;
-        brightCandidates.push({ index, score: topBrightScoreByBin[brightBase + k], layer: 'bright' });
+        brightCandidates.push({ index, score: topBrightScoreByBin[brightBase + k], layer: 'bright', stack: 0 });
         brightAdded++;
       }
       if (brightAdded === 0 && bestLumaByBin[b] >= fallbackThreshold && bestLumaIndexByBin[b] !== -1) {
-        brightCandidates.push({ index: bestLumaIndexByBin[b], score: bestLumaByBin[b], layer: 'bright' });
+        brightCandidates.push({ index: bestLumaIndexByBin[b], score: bestLumaByBin[b], layer: 'bright', stack: 0 });
       }
 
       const darkBase = b * topKDark;
       for (let k = 0; k < darkQuota; k++) {
         const index = topDarkIndexByBin[darkBase + k];
         if (index === -1) continue;
-        darkCandidates.push({ index, score: topDarkScoreByBin[darkBase + k], layer: 'dark' });
+        darkCandidates.push({ index, score: topDarkScoreByBin[darkBase + k], layer: 'dark', stack: 0 });
       }
     }
 
     edgeCandidates.sort((a, b) => b.score - a.score);
+    contourCandidates.sort((a, b) => b.score - a.score);
     brightCandidates.sort((a, b) => b.score - a.score);
     darkCandidates.sort((a, b) => b.score - a.score);
 
-    const totalCandidates = edgeCandidates.length + brightCandidates.length + darkCandidates.length;
+    const totalCandidates = edgeCandidates.length + contourCandidates.length + brightCandidates.length + darkCandidates.length;
     const keepCount = Math.min(this.config.maxPoints, totalCandidates);
-    const edgeTarget = Math.floor(keepCount * 0.42);
-    const brightTarget = Math.floor(keepCount * 0.38);
-    const darkTarget = keepCount - edgeTarget - brightTarget;
+    const uniqueTarget = Math.max(1, Math.floor(keepCount * 0.68));
+    const edgeTarget = Math.floor(uniqueTarget * 0.30);
+    const contourTarget = Math.floor(uniqueTarget * 0.22);
+    const brightTarget = Math.floor(uniqueTarget * 0.28);
+    const darkTarget = uniqueTarget - edgeTarget - contourTarget - brightTarget;
 
     const selected: LayerCandidate[] = [];
     const usedIndex = new Uint8Array(pixelCount);
@@ -349,22 +379,64 @@ export class FrameProcessor {
         const candidate = source[i];
         if (usedIndex[candidate.index] === 1) continue;
         usedIndex[candidate.index] = 1;
-        selected.push(candidate);
+        selected.push({ ...candidate, stack: 0 });
         targetCount--;
       }
     };
 
     takeLayer(edgeCandidates, edgeTarget);
+    takeLayer(contourCandidates, contourTarget);
     takeLayer(brightCandidates, brightTarget);
     takeLayer(darkCandidates, darkTarget);
 
+    const duplicateCountByIndex = new Uint8Array(pixelCount);
+    let edgeDuplicateCursor = 0;
+    let contourDuplicateCursor = 0;
+    while (selected.length < keepCount) {
+      let duplicated = false;
+
+      while (edgeDuplicateCursor < edgeCandidates.length) {
+        const candidate = edgeCandidates[edgeDuplicateCursor++];
+        if (candidate.score < edgeThreshold) continue;
+        const maxExtra = candidate.score > 0.72 ? 3 : candidate.score > 0.52 ? 2 : 1;
+        if (duplicateCountByIndex[candidate.index] >= maxExtra) continue;
+        duplicateCountByIndex[candidate.index]++;
+        selected.push({ ...candidate, stack: duplicateCountByIndex[candidate.index] });
+        duplicated = true;
+        break;
+      }
+      if (selected.length >= keepCount) break;
+
+      while (contourDuplicateCursor < contourCandidates.length) {
+        const candidate = contourCandidates[contourDuplicateCursor++];
+        if (candidate.score < 0.2) continue;
+        const maxExtra = candidate.score > 0.7 ? 2 : 1;
+        if (duplicateCountByIndex[candidate.index] >= maxExtra) continue;
+        duplicateCountByIndex[candidate.index]++;
+        selected.push({ ...candidate, stack: duplicateCountByIndex[candidate.index] });
+        duplicated = true;
+        break;
+      }
+      if (!duplicated) break;
+    }
+
     let edgeCursor = 0;
+    let contourCursor = 0;
     let brightCursor = 0;
     let darkCursor = 0;
     while (selected.length < keepCount) {
       let picked = false;
       while (edgeCursor < edgeCandidates.length) {
         const candidate = edgeCandidates[edgeCursor++];
+        if (usedIndex[candidate.index] === 1) continue;
+        usedIndex[candidate.index] = 1;
+        selected.push(candidate);
+        picked = true;
+        break;
+      }
+      if (selected.length >= keepCount) break;
+      while (contourCursor < contourCandidates.length) {
+        const candidate = contourCandidates[contourCursor++];
         if (usedIndex[candidate.index] === 1) continue;
         usedIndex[candidate.index] = 1;
         selected.push(candidate);
@@ -403,15 +475,25 @@ export class FrameProcessor {
       const ny = 1 - ((y - this.frameTop) / Math.max(1, this.frameBottom - this.frameTop - 1)) * 2;
       const tone = THREE.MathUtils.clamp((luma - binaryThreshold) / Math.max(1e-6, 1 - binaryThreshold), 0, 1);
       const layer = selected[n].layer;
-      const jitterScale = layer === 'edge' ? 0.004 : layer === 'bright' ? 0.006 : 0.008;
-      const jitter = (this.stableNoise(x, y) - 0.5) * jitterScale;
-      const layerBaseDepth = layer === 'edge' ? 0.08 : layer === 'bright' ? 0.015 : -0.08;
-      const layerDepthScale = layer === 'edge' ? 0.58 : layer === 'bright' ? 1.0 : 0.42;
-      const depth = layerBaseDepth + tone * depthScale * layerDepthScale;
+      const stack = selected[n].stack;
+      const jitterScale = layer === 'edge' ? 0.004 : layer === 'contour' ? 0.005 : layer === 'bright' ? 0.006 : 0.008;
+      const baseNoise = this.stableNoise(x, y);
+      const stackNoise = this.stableNoise(x + stack * 11, y + stack * 17);
+      const angle = stackNoise * Math.PI * 2;
+      const stackRadius =
+        stack <= 0
+          ? 0
+          : (layer === 'edge' ? 0.012 : layer === 'contour' ? 0.009 : 0.0) * (0.7 + stack * 0.28);
+      const jitterX = Math.cos(angle) * stackRadius + (baseNoise - 0.5) * jitterScale;
+      const jitterY = Math.sin(angle) * stackRadius + (stackNoise - 0.5) * jitterScale;
+      const layerBaseDepth = layer === 'edge' ? 0.08 : layer === 'contour' ? 0.04 : layer === 'bright' ? 0.015 : -0.08;
+      const layerDepthScale = layer === 'edge' ? 0.58 : layer === 'contour' ? 0.82 : layer === 'bright' ? 1.0 : 0.42;
+      const stackDepthBoost = stack <= 0 ? 0 : layer === 'edge' ? stack * 0.018 : layer === 'contour' ? stack * 0.011 : 0;
+      const depth = layerBaseDepth + tone * depthScale * layerDepthScale + stackDepthBoost;
 
       const p = count * 3;
-      this.positions[p] = nx * scaleX + jitter;
-      this.positions[p + 1] = ny * scaleY + jitter;
+      this.positions[p] = nx * scaleX + jitterX;
+      this.positions[p + 1] = ny * scaleY + jitterY;
       this.positions[p + 2] = depth;
 
       const f = count * 2;
@@ -423,11 +505,20 @@ export class FrameProcessor {
       const rawG = imageData[idx + 1] / 255;
       const rawB = imageData[idx + 2] / 255;
       const toneGlow = layer === 'edge'
-        ? 0.26 + tone * 0.8
+        ? 0.34 + tone * 0.92 + stack * 0.08
+        : layer === 'contour'
+          ? 0.28 + tone * 0.82 + stack * 0.05
         : layer === 'bright'
           ? 0.22 + tone * 0.72
           : 0.16 + tone * 0.58;
-      const layerGain = layer === 'edge' ? 1.06 : layer === 'bright' ? 1.0 : 0.76;
+      const layerGain =
+        layer === 'edge'
+          ? 1.14 + stack * 0.06
+          : layer === 'contour'
+            ? 1.06 + stack * 0.04
+            : layer === 'bright'
+              ? 0.94
+              : 0.72;
       const gamma = 0.92;
       this.colors[p] = Math.min(1, Math.pow(rawR, gamma) * toneGlow * layerGain);
       this.colors[p + 1] = Math.min(1, Math.pow(rawG, gamma) * toneGlow * layerGain);

@@ -4,6 +4,7 @@ import { persist } from 'zustand/middleware';
 interface VideoExpressionState {
   enabled: boolean;
   sourceType: 'screen' | 'local';
+  processingMode: 'baseline' | 'gpu_assist';
   localVideoUrl: string;
   sampleWidth: number;
   sampleHeight: number;
@@ -18,6 +19,7 @@ interface VideoExpressionState {
   maxPoints: number;
   setEnabled: (enabled: boolean) => void;
   setSourceType: (sourceType: 'screen' | 'local') => void;
+  setProcessingMode: (mode: 'baseline' | 'gpu_assist') => void;
   setLocalVideoUrl: (url: string) => void;
   setSampleSize: (width: number, height: number) => void;
   setSampleStep: (step: number) => void;
@@ -37,9 +39,10 @@ export const useVideoExpressionStore = create<VideoExpressionState>()(
     (set) => ({
       enabled: false,
       sourceType: 'screen',
+      processingMode: 'baseline',
       localVideoUrl: '',
-      sampleWidth: 200,
-      sampleHeight: 100,
+      sampleWidth: 600,
+      sampleHeight: 300,
       sampleStep: 2,
       brightBias: 0.12,
       lumaThresholdShift: -0.06,
@@ -51,6 +54,7 @@ export const useVideoExpressionStore = create<VideoExpressionState>()(
       maxPoints: 120000,
       setEnabled: (enabled) => set({ enabled }),
       setSourceType: (sourceType) => set({ sourceType }),
+      setProcessingMode: (processingMode) => set({ processingMode }),
       setLocalVideoUrl: (localVideoUrl) => set({ localVideoUrl }),
       setSampleSize: (sampleWidth, sampleHeight) => set({ sampleWidth, sampleHeight }),
       setSampleStep: (sampleStep) => set({ sampleStep }),
@@ -99,6 +103,19 @@ export const useVideoExpressionStore = create<VideoExpressionState>()(
     }),
     {
       name: 'video-expression-config',
+      version: 2,
+      migrate: (persistedState: unknown, version: number) => {
+        if (!persistedState || typeof persistedState !== 'object') return persistedState;
+        const state = persistedState as Partial<VideoExpressionState>;
+        if (version < 2 && state.sampleWidth === 200 && state.sampleHeight === 100) {
+          return {
+            ...state,
+            sampleWidth: 600,
+            sampleHeight: 300,
+          };
+        }
+        return state;
+      },
     }
   )
 );

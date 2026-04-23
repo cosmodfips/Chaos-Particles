@@ -31,6 +31,10 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
     uVideoTexture: { value: null as THREE.Texture | null },
     uVideoTexel: { value: new THREE.Vector2(1 / 512, 1 / 512) },
     uVideoAspect: { value: 1.0 },
+    uVideoAssistMode: { value: 0.0 },
+    uVideoAnalysisReady: { value: 0.0 },
+    uVideoAnalysisTexture: { value: null as THREE.Texture | null },
+    uVideoAnalysisTexel: { value: new THREE.Vector2(1 / 256, 1 / 256) },
   },
   vertexShader: `
     uniform float uTime;
@@ -44,6 +48,10 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
     uniform sampler2D uVideoTexture;
     uniform vec2 uVideoTexel;
     uniform float uVideoAspect;
+    uniform float uVideoAssistMode;
+    uniform float uVideoAnalysisReady;
+    uniform sampler2D uVideoAnalysisTexture;
+    uniform vec2 uVideoAnalysisTexel;
 
     attribute float size;
     attribute vec3 customColor;
@@ -52,6 +60,11 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
 
     varying vec3 vColor;
     varying float vVideoMask;
+    varying float vVideoLayerMix;
+
+    float getLuma(vec3 color) {
+      return dot(color, vec3(0.2126, 0.7152, 0.0722));
+    }
     
     // Simplex 3D Noise 
     vec4 permute(vec4 x){return mod(((x*34.0)+1.0)*x, 289.0);}
@@ -128,6 +141,9 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
     void main() {
       vColor = customColor;
       vVideoMask = 1.0;
+      vVideoLayerMix = 0.0;
+      float videoLuma = 0.0;
+      float videoEdge = 0.0;
       
       vec3 dir = normalize(position);
       vec3 newPosition = position;
@@ -177,31 +193,90 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
 
       if (uVideoMode > 0.5 && uVideoReady > 0.5) {
         vec2 uv = vec2(videoUv.x, 1.0 - videoUv.y);
-        vec2 sampleOffset = vec2((videoSeed - 0.5) * uVideoTexel.x, (fract(videoSeed * 17.13) - 0.5) * uVideoTexel.y);
-        vec3 c0 = texture2D(uVideoTexture, uv).rgb;
-        vec3 c1 = texture2D(uVideoTexture, uv + sampleOffset).rgb;
-        vec3 c2 = texture2D(uVideoTexture, uv + vec2(-sampleOffset.y, sampleOffset.x)).rgb;
-        vec3 videoColor = c0 * 0.58 + c1 * 0.26 + c2 * 0.16;
-        vec3 toneCompressed = videoColor / (videoColor + vec3(0.62));
-        videoColor = mix(videoColor, toneCompressed, 0.72);
-        float luma = dot(videoColor, vec3(0.2126, 0.7152, 0.0722));
+        vec3 videoColor;
+        vec3 shiftedVideoColor = vec3(0.0);
+        vec2 sourceTexel = uVideoTexel;
+        vec2 edgeDir = vec2(0.0);
+        if (uVideoAssistMode > 0.5 && uVideoAnalysisReady > 0.5) {
+          sourceTexel = uVideoAnalysisTexel;
+          vec4 analysis = texture2D(uVideoAnalysisTexture, uv);
+          videoColor = analysis.rgb;
+          videoLuma = getLuma(videoColor);
+          float left = getLuma(texture2D(uVideoAnalysisTexture, uv - vec2(uVideoAnalysisTexel.x, 0.0)).rgb);
+          float right = getLuma(texture2D(uVideoAnalysisTexture, uv + vec2(uVideoAnalysisTexel.x, 0.0)).rgb);
+          float up = getLuma(texture2D(uVideoAnalysisTexture, uv - vec2(0.0, uVideoAnalysisTexel.y)).rgb);
+          float down = getLuma(texture2D(uVideoAnalysisTexture, uv + vec2(0.0, uVideoAnalysisTexel.y)).rgb);
+          videoEdge = clamp((abs(right - left) + abs(down - up)) * 1.35, 0.0, 1.0);
+          edgeDir = vec2(right - left, down - up);
+          float edgeMask = smoothstep(0.04, 0.74, videoEdge);
+          vVideoMask = clamp(max(analysis.a, edgeMask * 0.96), 0.0, 1.0);
+        } else {
+          vec2 sampleOffset = vec2((videoSeed - 0.5) * uVideoTexel.x, (fract(videoSeed * 17.13) - 0.5) * uVideoTexel.y);
+          vec3 c0 = texture2D(uVideoTexture, uv).rgb;
+          vec3 c1 = texture2D(uVideoTexture, uv + sampleOffset).rgb;
+          vec3 c2 = texture2D(uVideoTexture, uv + vec2(-sampleOffset.y, sampleOffset.x)).rgb;
+          videoColor = c0 * 0.58 + c1 * 0.26 + c2 * 0.16;
+          vec3 toneCompressed = videoColor / (videoColor + vec3(0.62));
+          videoColor = mix(videoColor, toneCompressed, 0.72);
+          videoLuma = getLuma(videoColor);
 
-        float left = texture2D(uVideoTexture, uv - vec2(uVideoTexel.x, 0.0)).r;
-        float right = texture2D(uVideoTexture, uv + vec2(uVideoTexel.x, 0.0)).r;
-        float up = texture2D(uVideoTexture, uv - vec2(0.0, uVideoTexel.y)).r;
-        float down = texture2D(uVideoTexture, uv + vec2(0.0, uVideoTexel.y)).r;
-        float edge = clamp((abs(right - left) + abs(down - up)) * 1.6, 0.0, 1.0);
+          float left = texture2D(uVideoTexture, uv - vec2(uVideoTexel.x, 0.0)).r;
+          float right = texture2D(uVideoTexture, uv + vec2(uVideoTexel.x, 0.0)).r;
+          float up = texture2D(uVideoTexture, uv - vec2(0.0, uVideoTexel.y)).r;
+          float down = texture2D(uVideoTexture, uv + vec2(0.0, uVideoTexel.y)).r;
+          videoEdge = clamp((abs(right - left) + abs(down - up)) * 1.6, 0.0, 1.0);
+          edgeDir = vec2(right - left, down - up);
 
-        float brightMask = smoothstep(0.1, 0.9, luma);
-        float edgeMask = smoothstep(0.035, 0.72, edge);
-        float foregroundMask = smoothstep(0.12, 0.88, luma * 0.72 + edge * 0.95);
-        vVideoMask = clamp(max(foregroundMask, max(brightMask * 0.86, edgeMask * 0.98)), 0.0, 1.0);
+          float brightMask = smoothstep(0.1, 0.9, videoLuma);
+          float edgeMask = smoothstep(0.035, 0.72, videoEdge);
+          float foregroundMask = smoothstep(0.12, 0.88, videoLuma * 0.72 + videoEdge * 0.95);
+          vVideoMask = clamp(max(foregroundMask, max(brightMask * 0.86, edgeMask * 0.98)), 0.0, 1.0);
+        }
+
+        float edgeDirLen = length(edgeDir);
+        vec2 edgeNormal =
+          edgeDirLen > 0.0001
+            ? edgeDir / edgeDirLen
+            : vec2(cos(videoSeed * 6.28318), sin(videoSeed * 6.28318));
+        vec2 tangent = vec2(-edgeNormal.y, edgeNormal.x);
+        float layerSelector = step(0.52, fract(videoSeed * 23.17 + videoUv.x * 3.7 + videoUv.y * 5.1));
+        float layerStrength = layerSelector * smoothstep(0.06, 0.62, videoEdge) * smoothstep(0.12, 0.95, vVideoMask);
+        float layerDistance = (1.4 + videoSeed * 1.2) * (sourceTexel.x + sourceTexel.y) * 3.2;
+        vec2 shiftedUv = clamp(
+          uv + edgeNormal * layerDistance + tangent * (videoSeed - 0.5) * layerDistance * 0.65,
+          sourceTexel * 2.0,
+          vec2(1.0) - sourceTexel * 2.0
+        );
+        if (layerStrength > 0.001) {
+          if (uVideoAssistMode > 0.5 && uVideoAnalysisReady > 0.5) {
+            shiftedVideoColor = texture2D(uVideoAnalysisTexture, shiftedUv).rgb;
+          } else {
+            vec3 s0 = texture2D(uVideoTexture, shiftedUv).rgb;
+            vec3 s1 = texture2D(uVideoTexture, shiftedUv + tangent * layerDistance * 0.45).rgb;
+            vec3 shiftedCompressed = s0 / (s0 + vec3(0.62));
+            shiftedVideoColor = mix(s0 * 0.7 + s1 * 0.3, shiftedCompressed, 0.66);
+          }
+        } else {
+          shiftedVideoColor = videoColor;
+        }
 
         vec2 centered = (videoUv - vec2(0.5)) * 2.0;
-        float zDepth = (1.0 - luma) * 0.92 - edge * 0.32 + (videoSeed - 0.5) * 0.18;
+        float shiftedLuma = getLuma(shiftedVideoColor);
+        vec2 shiftedCentered = (shiftedUv - vec2(0.5)) * 2.0;
+        float zDepth = (1.0 - videoLuma) * 0.92 - videoEdge * 0.32 + (videoSeed - 0.5) * 0.18;
+        float shiftedDepth =
+          zDepth + layerStrength * (0.18 + videoEdge * 0.24) + (shiftedLuma - videoLuma) * 0.18;
         vec3 videoPosition = vec3(centered.x * uVideoAspect * 3.7, -centered.y * 3.7, zDepth);
+        vec3 shiftedPosition = vec3(
+          shiftedCentered.x * uVideoAspect * 3.74,
+          -shiftedCentered.y * 3.74,
+          shiftedDepth
+        );
+        vec3 layeredVideoPosition = mix(videoPosition, shiftedPosition, layerStrength);
         newPosition = mix(position, videoPosition, 0.96);
-        vColor = videoColor;
+        newPosition = mix(newPosition, layeredVideoPosition, 0.92);
+        vVideoLayerMix = layerStrength;
+        vColor = mix(videoColor, shiftedVideoColor, layerStrength * 0.72);
       }
 
       vec4 mvPosition = modelViewMatrix * vec4(newPosition, 1.0);
@@ -210,8 +285,8 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
       // Dynamic point size emphasizing distance, audio, and mouse interaction
       float pointScale = 1.0 + audioEffect * 0.2 + repulsion * 2.0;
       if (uVideoMode > 0.5 && uVideoReady > 0.5) {
-        float sizeMask = clamp(edge * 0.86 + (1.0 - luma) * 0.2 + vVideoMask * 0.26, 0.0, 1.0);
-        pointScale = 0.82 + sizeMask * 0.96;
+        float sizeMask = clamp(videoEdge * 0.86 + (1.0 - videoLuma) * 0.2 + vVideoMask * 0.26, 0.0, 1.0);
+        pointScale = 0.82 + sizeMask * 0.96 + vVideoLayerMix * 0.5;
       }
       gl_PointSize = size * (15.0 / -mvPosition.z) * pointScale;
     }
@@ -223,6 +298,7 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
 
     varying vec3 vColor;
     varying float vVideoMask;
+    varying float vVideoLayerMix;
 
     void main() {
       // Extremely sharp, tiny dot
@@ -234,8 +310,10 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
       
       // Blend base color with vertex specific color (same as original)
       vec3 finalColor = mix(uColor, vColor, mix(0.7, 1.0, uVideoMode));
+      finalColor = mix(finalColor, finalColor * 1.08 + vec3(0.035), vVideoLayerMix * uVideoMode * 0.45);
       float mask = mix(1.0, vVideoMask, uVideoMode);
-      float finalAlpha = alpha * uOpacity * pow(mask, mix(1.0, 1.2, uVideoMode));
+      float finalAlpha =
+        alpha * uOpacity * pow(mask, mix(1.0, 1.2, uVideoMode)) * (1.0 + vVideoLayerMix * uVideoMode * 0.38);
       if (finalAlpha < 0.03) discard;
 
       gl_FragColor = vec4(finalColor, finalAlpha);
@@ -246,10 +324,76 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
   blending: THREE.AdditiveBlending,
 });
 
+const createVideoAnalysisMaterial = () =>
+  new THREE.ShaderMaterial({
+    uniforms: {
+      uVideoTexture: { value: null as THREE.Texture | null },
+      uVideoReady: { value: 0.0 },
+      uVideoTexel: { value: new THREE.Vector2(1 / 512, 1 / 512) },
+      uBrightBias: { value: 0.12 },
+      uMaskBoost: { value: 0.0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uVideoTexture;
+      uniform float uVideoReady;
+      uniform vec2 uVideoTexel;
+      uniform float uBrightBias;
+      uniform float uMaskBoost;
+
+      varying vec2 vUv;
+
+      float getLuma(vec3 color) {
+        return dot(color, vec3(0.2126, 0.7152, 0.0722));
+      }
+
+      void main() {
+        if (uVideoReady < 0.5) {
+          gl_FragColor = vec4(0.0);
+          return;
+        }
+
+        vec2 texel = uVideoTexel * 1.15;
+        vec3 c0 = texture2D(uVideoTexture, vUv).rgb;
+        vec3 c1 = texture2D(uVideoTexture, vUv + vec2(texel.x, 0.0)).rgb;
+        vec3 c2 = texture2D(uVideoTexture, vUv + vec2(0.0, texel.y)).rgb;
+        vec3 mixedColor = c0 * 0.6 + c1 * 0.22 + c2 * 0.18;
+        vec3 toneCompressed = mixedColor / (mixedColor + vec3(0.6 - uBrightBias * 0.18));
+        vec3 finalColor = mix(mixedColor, toneCompressed, 0.72 + uBrightBias * 0.16);
+        float centerLuma = getLuma(finalColor);
+
+        float left = getLuma(texture2D(uVideoTexture, vUv - vec2(texel.x, 0.0)).rgb);
+        float right = getLuma(texture2D(uVideoTexture, vUv + vec2(texel.x, 0.0)).rgb);
+        float up = getLuma(texture2D(uVideoTexture, vUv - vec2(0.0, texel.y)).rgb);
+        float down = getLuma(texture2D(uVideoTexture, vUv + vec2(0.0, texel.y)).rgb);
+        float edge = clamp((abs(right - left) + abs(down - up)) * 1.4, 0.0, 1.0);
+        float brightMask = smoothstep(0.1, 0.92, centerLuma);
+        float edgeMask = smoothstep(0.04, 0.72, edge);
+        float foregroundMask = smoothstep(0.12, 0.9, centerLuma * 0.74 + edge * 0.94 + uMaskBoost);
+        float finalMask = clamp(max(foregroundMask, max(brightMask * 0.84, edgeMask * 0.96)), 0.0, 1.0);
+
+        gl_FragColor = vec4(finalColor, finalMask);
+      }
+    `,
+    depthWrite: false,
+    depthTest: false,
+  });
+
 const ParticleSystem = () => {
   const pointsRef = useRef<THREE.Points>(null);
   const videoDebugPointsRef = useRef<THREE.Points>(null);
   const materialRef = useRef<THREE.ShaderMaterial>(ParticlesMaterial);
+  const analysisMaterialRef = useRef<THREE.ShaderMaterial | null>(null);
+  const analysisSceneRef = useRef<THREE.Scene | null>(null);
+  const analysisCameraRef = useRef<THREE.OrthographicCamera | null>(null);
+  const analysisTargetRef = useRef<THREE.WebGLRenderTarget | null>(null);
 
   const audioSource = useAppStore(state => state.audioSource);
   const asrText = useAppStore(state => state.asrText);
@@ -267,6 +411,7 @@ const ParticleSystem = () => {
   const particleCount = particleConfig.particleCount;
   const isVideoMode = videoExpression.enabled && renderMode !== 'text';
   const useGpuVideoPipeline = isVideoMode;
+  const useGpuAssistProcessing = isVideoMode && videoExpression.processingMode === 'gpu_assist';
   const streamAdapterRef = useRef(new VideoStreamAdapter());
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
   const videoTextureRef = useRef<THREE.VideoTexture | null>(null);
@@ -281,6 +426,7 @@ const ParticleSystem = () => {
     renderMode,
     isVideoMode,
     sourceType: videoExpression.sourceType,
+    processingMode: videoExpression.processingMode,
     branch: 'idle',
     readyState: -1,
     videoWidth: 0,
@@ -347,7 +493,67 @@ const ParticleSystem = () => {
       activeParticleCount: 0,
       note: isVideoMode ? '已进入视频模式，等待视频帧' : '当前未进入视频模式',
     }, { force: true });
-  }, [isVideoMode, renderMode, videoExpression.enabled, videoExpression.sourceType]);
+  }, [isVideoMode, renderMode, videoExpression.enabled, videoExpression.sourceType, videoExpression.processingMode]);
+
+  useEffect(() => {
+    if (!analysisMaterialRef.current) {
+      analysisMaterialRef.current = createVideoAnalysisMaterial();
+    }
+    if (!analysisSceneRef.current) {
+      const scene = new THREE.Scene();
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), analysisMaterialRef.current);
+      scene.add(quad);
+      analysisSceneRef.current = scene;
+      analysisCameraRef.current = camera;
+    }
+    if (!analysisTargetRef.current) {
+      analysisTargetRef.current = new THREE.WebGLRenderTarget(
+        Math.max(1, videoExpression.sampleWidth),
+        Math.max(1, videoExpression.sampleHeight),
+        {
+          depthBuffer: false,
+          stencilBuffer: false,
+          minFilter: THREE.LinearFilter,
+          magFilter: THREE.LinearFilter,
+        }
+      );
+    }
+
+    analysisTargetRef.current.setSize(
+      Math.max(1, videoExpression.sampleWidth),
+      Math.max(1, videoExpression.sampleHeight)
+    );
+    analysisTargetRef.current.texture.generateMipmaps = false;
+    analysisTargetRef.current.texture.colorSpace = THREE.SRGBColorSpace;
+    materialRef.current.uniforms.uVideoAnalysisTexture.value = analysisTargetRef.current.texture;
+    materialRef.current.uniforms.uVideoAnalysisTexel.value.set(
+      1 / Math.max(1, videoExpression.sampleWidth),
+      1 / Math.max(1, videoExpression.sampleHeight)
+    );
+  }, [videoExpression.sampleWidth, videoExpression.sampleHeight]);
+
+  useEffect(() => {
+    return () => {
+      if (analysisTargetRef.current) {
+        analysisTargetRef.current.dispose();
+        analysisTargetRef.current = null;
+      }
+      if (analysisMaterialRef.current) {
+        analysisMaterialRef.current.dispose();
+        analysisMaterialRef.current = null;
+      }
+      if (analysisSceneRef.current) {
+        analysisSceneRef.current.traverse((obj) => {
+          if (obj instanceof THREE.Mesh) {
+            obj.geometry.dispose();
+          }
+        });
+        analysisSceneRef.current = null;
+      }
+      analysisCameraRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isVideoMode && videoDebugPointsRef.current) {
@@ -455,19 +661,24 @@ const ParticleSystem = () => {
           note: '视频已就绪，准备播放',
         }, { force: true });
 
-        if (videoTextureRef.current) {
-          videoTextureRef.current.dispose();
+        if (useGpuVideoPipeline) {
+          if (videoTextureRef.current) {
+            videoTextureRef.current.dispose();
+          }
+          const videoTexture = new THREE.VideoTexture(video);
+          videoTexture.minFilter = THREE.LinearFilter;
+          videoTexture.magFilter = THREE.LinearFilter;
+          videoTexture.generateMipmaps = false;
+          videoTexture.colorSpace = THREE.SRGBColorSpace;
+          videoTextureRef.current = videoTexture;
+          materialRef.current.uniforms.uVideoTexture.value = videoTexture;
+          materialRef.current.uniforms.uVideoTexel.value.set(1 / Math.max(1, video.videoWidth), 1 / Math.max(1, video.videoHeight));
+          materialRef.current.uniforms.uVideoAspect.value = video.videoWidth > 0 && video.videoHeight > 0 ? video.videoWidth / video.videoHeight : 1.0;
+          materialRef.current.uniforms.uVideoReady.value = 1.0;
+        } else {
+          materialRef.current.uniforms.uVideoTexture.value = null;
+          materialRef.current.uniforms.uVideoReady.value = 0.0;
         }
-        const videoTexture = new THREE.VideoTexture(video);
-        videoTexture.minFilter = THREE.LinearFilter;
-        videoTexture.magFilter = THREE.LinearFilter;
-        videoTexture.generateMipmaps = false;
-        videoTexture.colorSpace = THREE.SRGBColorSpace;
-        videoTextureRef.current = videoTexture;
-        materialRef.current.uniforms.uVideoTexture.value = videoTexture;
-        materialRef.current.uniforms.uVideoTexel.value.set(1 / Math.max(1, video.videoWidth), 1 / Math.max(1, video.videoHeight));
-        materialRef.current.uniforms.uVideoAspect.value = video.videoWidth > 0 && video.videoHeight > 0 ? video.videoWidth / video.videoHeight : 1.0;
-        materialRef.current.uniforms.uVideoReady.value = 1.0;
 
         await video.play();
         pushVideoDebug({
@@ -476,7 +687,7 @@ const ParticleSystem = () => {
           videoWidth: video.videoWidth,
           videoHeight: video.videoHeight,
           currentTime: video.currentTime,
-          note: '视频播放中，等待 FrameProcessor 采样',
+          note: '视频播放中，等待粒子采样链路接管',
         }, { force: true });
       } catch (error) {
         pushVideoDebug({
@@ -725,6 +936,7 @@ const ParticleSystem = () => {
       renderMode,
       isVideoMode,
       sourceType: videoExpression.sourceType,
+      processingMode: videoExpression.processingMode,
       ...patch,
     };
     videoDebugStateRef.current = next;
@@ -780,6 +992,7 @@ const ParticleSystem = () => {
 
     if (!videoElementRef.current) {
       materialRef.current.uniforms.uVideoReady.value = 0.0;
+      materialRef.current.uniforms.uVideoAnalysisReady.value = 0.0;
       pushVideoDebug({
         branch: 'missing-video-element',
         readyState: -1,
@@ -797,6 +1010,7 @@ const ParticleSystem = () => {
 
     if (videoElementRef.current.readyState < 2) {
       materialRef.current.uniforms.uVideoReady.value = 0.0;
+      materialRef.current.uniforms.uVideoAnalysisReady.value = 0.0;
       pushVideoDebug({
         branch: 'waiting-video-ready',
         readyState: videoElementRef.current.readyState,
@@ -821,18 +1035,46 @@ const ParticleSystem = () => {
 
     if (useGpuVideoPipeline) {
       materialRef.current.uniforms.uVideoReady.value = 1.0;
+      if (
+        useGpuAssistProcessing &&
+        analysisMaterialRef.current &&
+        analysisSceneRef.current &&
+        analysisCameraRef.current &&
+        analysisTargetRef.current &&
+        videoTextureRef.current
+      ) {
+        analysisMaterialRef.current.uniforms.uVideoTexture.value = videoTextureRef.current;
+        analysisMaterialRef.current.uniforms.uVideoReady.value = 1.0;
+        analysisMaterialRef.current.uniforms.uVideoTexel.value.set(
+          1 / Math.max(1, videoElementRef.current.videoWidth),
+          1 / Math.max(1, videoElementRef.current.videoHeight)
+        );
+        analysisMaterialRef.current.uniforms.uBrightBias.value = videoExpression.brightBias;
+        analysisMaterialRef.current.uniforms.uMaskBoost.value = Math.max(0, -videoExpression.lumaThresholdShift * 0.45);
+
+        const previousTarget = state.gl.getRenderTarget();
+        state.gl.setRenderTarget(analysisTargetRef.current);
+        state.gl.clear();
+        state.gl.render(analysisSceneRef.current, analysisCameraRef.current);
+        state.gl.setRenderTarget(previousTarget);
+        materialRef.current.uniforms.uVideoAnalysisReady.value = 1.0;
+      } else {
+        materialRef.current.uniforms.uVideoAnalysisReady.value = 0.0;
+      }
       if (videoDebugPointsRef.current) {
         videoDebugPointsRef.current.geometry.setDrawRange(0, 0);
       }
       pushVideoDebug({
-        branch: 'gpu-video-mapped',
+        branch: useGpuAssistProcessing ? 'gpu-video-assist' : 'gpu-video-baseline',
         readyState: videoElementRef.current.readyState,
         videoWidth: videoElementRef.current.videoWidth,
         videoHeight: videoElementRef.current.videoHeight,
         currentTime: videoElementRef.current.currentTime,
         sampleCount: particleCount,
         activeParticleCount: particleCount,
-        note: 'GPU shader 直接采样视频纹理',
+        note: useGpuAssistProcessing
+          ? 'GPU 先离屏分析，再由主粒子 shader 读取分析纹理'
+          : '当前基线：主粒子 shader 直接采样视频纹理',
       });
       return;
     }
@@ -949,12 +1191,21 @@ const ParticleSystem = () => {
     if (!materialRef.current || !pointsRef.current) return;
 
     const targetColor = new THREE.Color(isVideoMode ? '#ffffff' : emotionConfig.color);
+    const gpuVideoActive = isVideoMode && useGpuVideoPipeline;
+    const gpuAssistActive =
+      gpuVideoActive &&
+      useGpuAssistProcessing &&
+      materialRef.current.uniforms.uVideoAnalysisReady.value > 0.5;
     materialRef.current.uniforms.uColor.value.lerp(targetColor, isVideoMode ? 0.12 : 0.05);
     materialRef.current.blending = isVideoMode ? THREE.NormalBlending : THREE.AdditiveBlending;
-    materialRef.current.uniforms.uVideoMode.value = isVideoMode ? 1.0 : 0.0;
+    materialRef.current.uniforms.uVideoMode.value = gpuVideoActive ? 1.0 : 0.0;
+    materialRef.current.uniforms.uVideoAssistMode.value = gpuAssistActive ? 1.0 : 0.0;
     materialRef.current.uniforms.uVideoReady.value =
-      isVideoMode && !!videoTextureRef.current && (videoElementRef.current?.readyState ?? 0) >= 2 ? 1.0 : 0.0;
-    if (isVideoMode && videoElementRef.current) {
+      gpuVideoActive && !!videoTextureRef.current && (videoElementRef.current?.readyState ?? 0) >= 2 ? 1.0 : 0.0;
+    if (!gpuVideoActive) {
+      materialRef.current.uniforms.uVideoAnalysisReady.value = 0.0;
+    }
+    if (gpuVideoActive && videoElementRef.current) {
       materialRef.current.uniforms.uVideoAspect.value =
         videoElementRef.current.videoWidth > 0 && videoElementRef.current.videoHeight > 0
           ? videoElementRef.current.videoWidth / videoElementRef.current.videoHeight
@@ -1079,6 +1330,7 @@ const ParticleSystem = () => {
               `renderMode: ${videoDebugState.renderMode}`,
               `isVideoMode: ${String(videoDebugState.isVideoMode)}`,
               `sourceType: ${videoDebugState.sourceType}`,
+              `processingMode: ${videoDebugState.processingMode}`,
               `branch: ${videoDebugState.branch}`,
               `readyState: ${videoDebugState.readyState}`,
               `videoSize: ${videoDebugState.videoWidth} x ${videoDebugState.videoHeight}`,

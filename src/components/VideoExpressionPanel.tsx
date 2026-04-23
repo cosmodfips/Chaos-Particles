@@ -19,6 +19,11 @@ const TONE_PRESETS = [
   { key: 'high' as const, label: '高对比' },
 ];
 
+const PROCESSING_OPTIONS = [
+  { label: '当前基线', value: 'baseline' as const },
+  { label: 'GPU 辅助', value: 'gpu_assist' as const },
+];
+
 export const VideoExpressionPanel: React.FC = () => {
   const [open, setOpen] = useState(false);
   const previousBlobUrlRef = useRef<string | null>(null);
@@ -28,6 +33,8 @@ export const VideoExpressionPanel: React.FC = () => {
     setEnabled,
     sourceType,
     setSourceType,
+    processingMode,
+    setProcessingMode,
     setLocalVideoUrl,
     brightBias,
     setBrightBias,
@@ -106,6 +113,26 @@ export const VideoExpressionPanel: React.FC = () => {
                     'py-1.5 text-xs rounded border transition-colors',
                     renderMode === item.value
                       ? 'bg-blue-500/25 border-blue-400/50 text-blue-200'
+                      : 'bg-white/5 border-white/10 text-white/60 hover:text-white/80'
+                  )}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="mb-3">
+            <div className="text-xs text-white/60 mb-2">处理模式</div>
+            <div className="grid grid-cols-2 gap-2">
+              {PROCESSING_OPTIONS.map((item) => (
+                <button
+                  key={item.value}
+                  onClick={() => setProcessingMode(item.value)}
+                  className={cn(
+                    'py-1.5 text-xs rounded border transition-colors',
+                    processingMode === item.value
+                      ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-200'
                       : 'bg-white/5 border-white/10 text-white/60 hover:text-white/80'
                   )}
                 >
