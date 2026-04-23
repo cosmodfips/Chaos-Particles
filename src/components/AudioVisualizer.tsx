@@ -35,6 +35,11 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
     uVideoAnalysisReady: { value: 0.0 },
     uVideoAnalysisTexture: { value: null as THREE.Texture | null },
     uVideoAnalysisTexel: { value: new THREE.Vector2(1 / 256, 1 / 256) },
+    uVideoLayerCount: { value: 2.0 },
+    uVideoLayerDistance: { value: 1.0 },
+    uVideoLayerParticipation: { value: 0.58 },
+    uVideoLayerDepthSpacing: { value: 0.2 },
+    uVideoLayerRotationOffset: { value: 0.0 },
   },
   vertexShader: `
     uniform float uTime;
@@ -52,6 +57,11 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
     uniform float uVideoAnalysisReady;
     uniform sampler2D uVideoAnalysisTexture;
     uniform vec2 uVideoAnalysisTexel;
+    uniform float uVideoLayerCount;
+    uniform float uVideoLayerDistance;
+    uniform float uVideoLayerParticipation;
+    uniform float uVideoLayerDepthSpacing;
+    uniform float uVideoLayerRotationOffset;
 
     attribute float size;
     attribute vec3 customColor;
@@ -239,20 +249,46 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
             ? edgeDir / edgeDirLen
             : vec2(cos(videoSeed * 6.28318), sin(videoSeed * 6.28318));
         vec2 tangent = vec2(-edgeNormal.y, edgeNormal.x);
-        float layerSelector = step(0.52, fract(videoSeed * 23.17 + videoUv.x * 3.7 + videoUv.y * 5.1));
-        float layerStrength = layerSelector * smoothstep(0.06, 0.62, videoEdge) * smoothstep(0.12, 0.95, vVideoMask);
-        float layerDistance = (1.4 + videoSeed * 1.2) * (sourceTexel.x + sourceTexel.y) * 3.2;
+        float totalLayers = max(1.0, floor(uVideoLayerCount + 0.5));
+        float layerSeed = fract(videoSeed * 23.17 + videoUv.x * 3.7 + videoUv.y * 5.1);
+        float layerIndex = floor(layerSeed * totalLayers);
+        float humanLayer = layerIndex + 1.0;
+        float layerProgress = totalLayers > 1.0 ? layerIndex / (totalLayers - 1.0) : 0.0;
+        float contentLayerCount = floor((totalLayers + 1.0) * 0.5);
+        float contentOrdinal = floor(layerIndex * 0.5);
+        float angleStep = contentLayerCount > 0.0 ? 6.28318530718 / contentLayerCount : 0.0;
+        float angle = uVideoLayerRotationOffset + contentOrdinal * angleStep;
+        vec2 layerDir = edgeNormal * cos(angle) + tangent * sin(angle);
+        vec2 layerTan = vec2(-layerDir.y, layerDir.x);
+        float oddMask = step(0.5, mod(humanLayer, 2.0));
+        float evenMask = 1.0 - oddMask;
+        float oddExtraMask = oddMask * step(1.5, humanLayer);
+        float evenOrdinal = floor(layerIndex * 0.5);
+        float peakWeight = pow(0.5, evenOrdinal + 1.0);
+        float baseDistance = (1.35 + videoSeed * 1.2) * (sourceTexel.x + sourceTexel.y) * 3.2 * uVideoLayerDistance;
+        float oddStrength =
+          oddExtraMask *
+          smoothstep(0.06, 0.62, videoEdge) *
+          smoothstep(0.12, 0.95, vVideoMask) *
+          uVideoLayerParticipation;
+        float evenStrength =
+          evenMask *
+          smoothstep(0.08, 0.8, videoEdge) *
+          smoothstep(0.12, 0.95, vVideoMask) *
+          peakWeight *
+          uVideoLayerParticipation;
+        float layerStrength = max(oddStrength, evenStrength);
         vec2 shiftedUv = clamp(
-          uv + edgeNormal * layerDistance + tangent * (videoSeed - 0.5) * layerDistance * 0.65,
+          uv + layerDir * baseDistance * oddExtraMask + layerTan * (videoSeed - 0.5) * baseDistance * 0.45 * oddExtraMask,
           sourceTexel * 2.0,
           vec2(1.0) - sourceTexel * 2.0
         );
-        if (layerStrength > 0.001) {
+        if (oddStrength > 0.001) {
           if (uVideoAssistMode > 0.5 && uVideoAnalysisReady > 0.5) {
             shiftedVideoColor = texture2D(uVideoAnalysisTexture, shiftedUv).rgb;
           } else {
             vec3 s0 = texture2D(uVideoTexture, shiftedUv).rgb;
-            vec3 s1 = texture2D(uVideoTexture, shiftedUv + tangent * layerDistance * 0.45).rgb;
+            vec3 s1 = texture2D(uVideoTexture, shiftedUv + layerTan * baseDistance * 0.35).rgb;
             vec3 shiftedCompressed = s0 / (s0 + vec3(0.62));
             shiftedVideoColor = mix(s0 * 0.7 + s1 * 0.3, shiftedCompressed, 0.66);
           }
@@ -265,18 +301,25 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
         vec2 shiftedCentered = (shiftedUv - vec2(0.5)) * 2.0;
         float zDepth = (1.0 - videoLuma) * 0.92 - videoEdge * 0.32 + (videoSeed - 0.5) * 0.18;
         float shiftedDepth =
-          zDepth + layerStrength * (0.18 + videoEdge * 0.24) + (shiftedLuma - videoLuma) * 0.18;
+          zDepth +
+          (layerProgress - 0.12) * uVideoLayerDepthSpacing +
+          oddStrength * (0.08 + videoEdge * 0.14) +
+          evenStrength * (0.16 + videoEdge * 0.26) +
+          (shiftedLuma - videoLuma) * 0.16;
         vec3 videoPosition = vec3(centered.x * uVideoAspect * 3.7, -centered.y * 3.7, zDepth);
         vec3 shiftedPosition = vec3(
           shiftedCentered.x * uVideoAspect * 3.74,
           -shiftedCentered.y * 3.74,
           shiftedDepth
         );
-        vec3 layeredVideoPosition = mix(videoPosition, shiftedPosition, layerStrength);
+        vec3 layeredVideoPosition = mix(videoPosition, shiftedPosition, oddStrength);
+        layeredVideoPosition.z += evenStrength * (0.2 + videoEdge * 0.28);
         newPosition = mix(position, videoPosition, 0.96);
-        newPosition = mix(newPosition, layeredVideoPosition, 0.92);
+        newPosition = mix(newPosition, layeredVideoPosition, clamp(0.76 + layerStrength * 0.28, 0.0, 1.0));
         vVideoLayerMix = layerStrength;
-        vColor = mix(videoColor, shiftedVideoColor, layerStrength * 0.72);
+        vec3 peakColor = videoColor * (1.0 + evenStrength * 0.55) + vec3(evenStrength * 0.05);
+        vec3 layeredColor = mix(videoColor, shiftedVideoColor, oddStrength * 0.82);
+        vColor = mix(layeredColor, peakColor, evenStrength);
       }
 
       vec4 mvPosition = modelViewMatrix * vec4(newPosition, 1.0);
@@ -286,7 +329,7 @@ const ParticlesMaterial = new THREE.ShaderMaterial({
       float pointScale = 1.0 + audioEffect * 0.2 + repulsion * 2.0;
       if (uVideoMode > 0.5 && uVideoReady > 0.5) {
         float sizeMask = clamp(videoEdge * 0.86 + (1.0 - videoLuma) * 0.2 + vVideoMask * 0.26, 0.0, 1.0);
-        pointScale = 0.82 + sizeMask * 0.96 + vVideoLayerMix * 0.5;
+        pointScale = 0.82 + sizeMask * 0.96 + vVideoLayerMix * 0.56;
       }
       gl_PointSize = size * (15.0 / -mvPosition.z) * pointScale;
     }
@@ -452,6 +495,11 @@ const ParticleSystem = () => {
     flowStrength: videoExpression.flowStrength,
     pointSize: videoExpression.pointSize,
     maxPoints: videoExpression.maxPoints,
+    shaderLayerCount: videoExpression.shaderLayerCount,
+    shaderDeflectionDistance: videoExpression.shaderDeflectionDistance,
+    shaderParticipation: videoExpression.shaderParticipation,
+    shaderDepthSpacing: videoExpression.shaderDepthSpacing,
+    shaderRotationOffset: videoExpression.shaderRotationOffset,
   }), [
     videoExpression.enabled,
     videoExpression.sampleWidth,
@@ -465,6 +513,11 @@ const ParticleSystem = () => {
     videoExpression.flowStrength,
     videoExpression.pointSize,
     videoExpression.maxPoints,
+    videoExpression.shaderLayerCount,
+    videoExpression.shaderDeflectionDistance,
+    videoExpression.shaderParticipation,
+    videoExpression.shaderDepthSpacing,
+    videoExpression.shaderRotationOffset,
     renderMode,
   ]);
 
@@ -794,19 +847,58 @@ const ParticleSystem = () => {
     return coords;
   }, [asrText, particleConfig, renderMode]);
 
-  // Generate particles based on text coordinates
-  const [positions, targetPositions, colors, sizes] = useMemo(() => {
-    const positions = new Float32Array(particleCount * 3);
-    const targetPositions = new Float32Array(particleCount * 3);
-    const colors = new Float32Array(particleCount * 3);
-    const sizes = new Float32Array(particleCount);
+  // 粒子当前位置只在粒子总数变化时初始化，避免文本切换时回退到基础球体
+  const positions = useMemo(() => {
+    const next = new Float32Array(particleCount * 3);
+    for (let i = 0; i < particleCount; i++) {
+      const r = 3.5 + Math.pow(hashFloat(i, 0.71), 3.0) * 2.0;
+      const theta = hashFloat(i, 1.93) * Math.PI * 2;
+      const phi = Math.acos(hashFloat(i, 3.17) * 2 - 1);
+      const p = i * 3;
+      next[p] = r * Math.sin(phi) * Math.cos(theta);
+      next[p + 1] = r * Math.sin(phi) * Math.sin(theta);
+      next[p + 2] = r * Math.cos(phi);
+    }
+    return next;
+  }, [particleCount]);
 
+  // 目标位会在文本更新时被原位覆写，实现流式过渡
+  const targetPositions = useMemo(() => {
+    const next = new Float32Array(particleCount * 3);
+    next.set(positions);
+    return next;
+  }, [particleCount, positions]);
+
+  const [colors, sizes] = useMemo(() => {
+    const nextColors = new Float32Array(particleCount * 3);
+    const nextSizes = new Float32Array(particleCount);
     const color = new THREE.Color();
-    const textLen = textCoordinates.length;
+    const baseHue = ((particleConfig.textHue + particleConfig.haloHue) / 2) % 360 / 360;
 
-    // 计算文字边界框，用于光晕分布
+    for (let i = 0; i < particleCount; i++) {
+      const p = i * 3;
+      color.setHSL(baseHue + (hashFloat(i, 6.83) - 0.5) * 0.08, 0.8, 0.6);
+      nextColors[p] = color.r;
+      nextColors[p + 1] = color.g;
+      nextColors[p + 2] = color.b;
+      nextSizes[i] = hashFloat(i, 8.21) * 0.35 + 0.05;
+    }
+
+    return [nextColors, nextSizes];
+  }, [particleCount, particleConfig.haloHue, particleConfig.textHue]);
+
+  const seededTextStartRef = useRef(false);
+
+  useEffect(() => {
+    const textLen = textCoordinates.length;
     let textBounds = { minX: 0, maxX: 0, minY: 0, maxY: 0 };
     if (textLen > 0) {
+      textBounds = {
+        minX: Number.POSITIVE_INFINITY,
+        maxX: Number.NEGATIVE_INFINITY,
+        minY: Number.POSITIVE_INFINITY,
+        maxY: Number.NEGATIVE_INFINITY,
+      };
       for (const coord of textCoordinates) {
         textBounds.minX = Math.min(textBounds.minX, coord.x);
         textBounds.maxX = Math.max(textBounds.maxX, coord.x);
@@ -815,60 +907,45 @@ const ParticleSystem = () => {
       }
     }
 
-    const textParticleThreshold = particleCount * particleConfig.textParticleRatio;
+    const textCenterX = (textBounds.minX + textBounds.maxX) * 0.5;
+    const textCenterY = (textBounds.minY + textBounds.maxY) * 0.5;
+    const textParticleThreshold = Math.floor(particleCount * particleConfig.textParticleRatio);
 
     for (let i = 0; i < particleCount; i++) {
-      // 1. 计算目标位置
+      const p = i * 3;
       if (textLen > 0) {
         if (i < textParticleThreshold) {
-          const coord = textCoordinates[Math.floor(Math.random() * textLen)];
-          targetPositions[i * 3] = coord.x + (Math.random() - 0.5) * particleConfig.scatterAmount;
-          targetPositions[i * 3 + 1] = coord.y + (Math.random() - 0.5) * particleConfig.scatterAmount;
-          targetPositions[i * 3 + 2] = coord.z + (Math.random() - 0.5) * particleConfig.zScatter;
+          const coord = textCoordinates[Math.floor(hashFloat(i, 12.17) * textLen)];
+          targetPositions[p] = coord.x + (hashFloat(i, 14.11) - 0.5) * particleConfig.scatterAmount;
+          targetPositions[p + 1] = coord.y + (hashFloat(i, 15.37) - 0.5) * particleConfig.scatterAmount;
+          targetPositions[p + 2] = coord.z + (hashFloat(i, 16.61) - 0.5) * particleConfig.zScatter;
         } else {
-          const angle = Math.random() * Math.PI * 2;
-          const radius = particleConfig.haloRadiusMin + Math.random() * (particleConfig.haloRadiusMax - particleConfig.haloRadiusMin);
-          const textCenterX = (textBounds.minX + textBounds.maxX) / 2;
-          const textCenterY = (textBounds.minY + textBounds.maxY) / 2;
-
-          targetPositions[i * 3] = textCenterX + Math.cos(angle) * radius;
-          targetPositions[i * 3 + 1] = textCenterY + Math.sin(angle) * radius;
-          targetPositions[i * 3 + 2] = (Math.random() - 0.5) * particleConfig.haloZSpread;
+          const angle = hashFloat(i, 17.89) * Math.PI * 2;
+          const radius =
+            particleConfig.haloRadiusMin +
+            hashFloat(i, 19.23) * (particleConfig.haloRadiusMax - particleConfig.haloRadiusMin);
+          targetPositions[p] = textCenterX + Math.cos(angle) * radius;
+          targetPositions[p + 1] = textCenterY + Math.sin(angle) * radius;
+          targetPositions[p + 2] = (hashFloat(i, 20.71) - 0.5) * particleConfig.haloZSpread;
         }
       } else {
-        const r = 3.5 + Math.pow(Math.random(), 3.0) * 2.0;
-        const theta = Math.random() * Math.PI * 2;
-        const phi = Math.acos(Math.random() * 2 - 1);
-        targetPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-        targetPositions[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta);
-        targetPositions[i * 3 + 2] = r * Math.cos(phi);
+        const r = 3.5 + Math.pow(hashFloat(i, 22.07), 3.0) * 2.0;
+        const theta = hashFloat(i, 23.43) * Math.PI * 2;
+        const phi = Math.acos(hashFloat(i, 24.79) * 2 - 1);
+        targetPositions[p] = r * Math.sin(phi) * Math.cos(theta);
+        targetPositions[p + 1] = r * Math.sin(phi) * Math.sin(theta);
+        targetPositions[p + 2] = r * Math.cos(phi);
       }
-
-      // 2. 设置初始位置
-      if (particleConfig.skipInitialSphere && textLen > 0) {
-        positions[i * 3] = targetPositions[i * 3];
-        positions[i * 3 + 1] = targetPositions[i * 3 + 1];
-        positions[i * 3 + 2] = targetPositions[i * 3 + 2];
-      } else {
-        const r = 3.5 + Math.pow(Math.random(), 3.0) * 2.0;
-        const theta = Math.random() * Math.PI * 2;
-        const phi = Math.acos(Math.random() * 2 - 1);
-        positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-        positions[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta);
-        positions[i * 3 + 2] = r * Math.cos(phi);
-      }
-
-      const baseHue = ((particleConfig.textHue + particleConfig.haloHue) / 2) % 360 / 360;
-      color.setHSL(baseHue + (Math.random() - 0.5) * 0.08, 0.8, 0.6);
-      colors[i * 3] = color.r;
-      colors[i * 3 + 1] = color.g;
-      colors[i * 3 + 2] = color.b;
-
-      sizes[i] = Math.random() * 0.35 + 0.05;
     }
 
-    return [positions, targetPositions, colors, sizes];
-  }, [particleCount, textCoordinates, particleConfig]);
+    if (particleConfig.skipInitialSphere && textLen > 0 && !seededTextStartRef.current) {
+      positions.set(targetPositions);
+      seededTextStartRef.current = true;
+      if (pointsRef.current) {
+        pointsRef.current.geometry.attributes.position.needsUpdate = true;
+      }
+    }
+  }, [particleCount, particleConfig, positions, targetPositions, textCoordinates]);
 
   const [videoDebugPositions, videoDebugColors] = useMemo(() => {
     return [
@@ -1200,6 +1277,13 @@ const ParticleSystem = () => {
     materialRef.current.blending = isVideoMode ? THREE.NormalBlending : THREE.AdditiveBlending;
     materialRef.current.uniforms.uVideoMode.value = gpuVideoActive ? 1.0 : 0.0;
     materialRef.current.uniforms.uVideoAssistMode.value = gpuAssistActive ? 1.0 : 0.0;
+    materialRef.current.uniforms.uVideoLayerCount.value = videoExpression.shaderLayerCount;
+    materialRef.current.uniforms.uVideoLayerDistance.value = videoExpression.shaderDeflectionDistance;
+    materialRef.current.uniforms.uVideoLayerParticipation.value = videoExpression.shaderParticipation;
+    materialRef.current.uniforms.uVideoLayerDepthSpacing.value = videoExpression.shaderDepthSpacing;
+    materialRef.current.uniforms.uVideoLayerRotationOffset.value = THREE.MathUtils.degToRad(
+      videoExpression.shaderRotationOffset
+    );
     materialRef.current.uniforms.uVideoReady.value =
       gpuVideoActive && !!videoTextureRef.current && (videoElementRef.current?.readyState ?? 0) >= 2 ? 1.0 : 0.0;
     if (!gpuVideoActive) {

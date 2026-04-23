@@ -17,6 +17,11 @@ interface VideoExpressionState {
   flowStrength: number;
   pointSize: number;
   maxPoints: number;
+  shaderLayerCount: number;
+  shaderDeflectionDistance: number;
+  shaderParticipation: number;
+  shaderDepthSpacing: number;
+  shaderRotationOffset: number;
   setEnabled: (enabled: boolean) => void;
   setSourceType: (sourceType: 'screen' | 'local') => void;
   setProcessingMode: (mode: 'baseline' | 'gpu_assist') => void;
@@ -31,6 +36,11 @@ interface VideoExpressionState {
   setFlowStrength: (value: number) => void;
   setPointSize: (size: number) => void;
   setMaxPoints: (count: number) => void;
+  setShaderLayerCount: (count: number) => void;
+  setShaderDeflectionDistance: (distance: number) => void;
+  setShaderParticipation: (ratio: number) => void;
+  setShaderDepthSpacing: (spacing: number) => void;
+  setShaderRotationOffset: (degrees: number) => void;
   applyTonePreset: (preset: 'low' | 'medium' | 'high') => void;
 }
 
@@ -52,6 +62,11 @@ export const useVideoExpressionStore = create<VideoExpressionState>()(
       flowStrength: 1.4,
       pointSize: 0.06,
       maxPoints: 120000,
+      shaderLayerCount: 2,
+      shaderDeflectionDistance: 1.0,
+      shaderParticipation: 0.58,
+      shaderDepthSpacing: 0.2,
+      shaderRotationOffset: 0,
       setEnabled: (enabled) => set({ enabled }),
       setSourceType: (sourceType) => set({ sourceType }),
       setProcessingMode: (processingMode) => set({ processingMode }),
@@ -66,6 +81,16 @@ export const useVideoExpressionStore = create<VideoExpressionState>()(
       setFlowStrength: (flowStrength) => set({ flowStrength }),
       setPointSize: (pointSize) => set({ pointSize }),
       setMaxPoints: (maxPoints) => set({ maxPoints }),
+      setShaderLayerCount: (shaderLayerCount) =>
+        set({ shaderLayerCount: Math.min(8, Math.max(1, Math.round(shaderLayerCount))) }),
+      setShaderDeflectionDistance: (shaderDeflectionDistance) =>
+        set({ shaderDeflectionDistance: Math.min(3, Math.max(0, shaderDeflectionDistance)) }),
+      setShaderParticipation: (shaderParticipation) =>
+        set({ shaderParticipation: Math.min(1, Math.max(0, shaderParticipation)) }),
+      setShaderDepthSpacing: (shaderDepthSpacing) =>
+        set({ shaderDepthSpacing: Math.min(0.8, Math.max(0, shaderDepthSpacing)) }),
+      setShaderRotationOffset: (shaderRotationOffset) =>
+        set({ shaderRotationOffset: Math.min(180, Math.max(-180, shaderRotationOffset)) }),
       applyTonePreset: (preset) =>
         set(() => {
           if (preset === 'low') {
@@ -103,18 +128,27 @@ export const useVideoExpressionStore = create<VideoExpressionState>()(
     }),
     {
       name: 'video-expression-config',
-      version: 2,
+      version: 3,
       migrate: (persistedState: unknown, version: number) => {
         if (!persistedState || typeof persistedState !== 'object') return persistedState;
         const state = persistedState as Partial<VideoExpressionState>;
+        const nextState: Partial<VideoExpressionState> = { ...state };
         if (version < 2 && state.sampleWidth === 200 && state.sampleHeight === 100) {
-          return {
-            ...state,
-            sampleWidth: 600,
-            sampleHeight: 300,
-          };
+          nextState.sampleWidth = 600;
+          nextState.sampleHeight = 300;
         }
-        return state;
+        if (version < 3) {
+          nextState.shaderLayerCount = typeof state.shaderLayerCount === 'number' ? state.shaderLayerCount : 2;
+          nextState.shaderDeflectionDistance =
+            typeof state.shaderDeflectionDistance === 'number' ? state.shaderDeflectionDistance : 1.0;
+          nextState.shaderParticipation =
+            typeof state.shaderParticipation === 'number' ? state.shaderParticipation : 0.58;
+          nextState.shaderDepthSpacing =
+            typeof state.shaderDepthSpacing === 'number' ? state.shaderDepthSpacing : 0.2;
+          nextState.shaderRotationOffset =
+            typeof state.shaderRotationOffset === 'number' ? state.shaderRotationOffset : 0;
+        }
+        return nextState;
       },
     }
   )

@@ -14,6 +14,11 @@ export interface VideoExpressionConfig {
   flowStrength: number;
   pointSize: number;
   maxPoints: number;
+  shaderLayerCount: number;
+  shaderDeflectionDistance: number;
+  shaderParticipation: number;
+  shaderDepthSpacing: number;
+  shaderRotationOffset: number;
 }
 
 export interface FrameProcessResult {

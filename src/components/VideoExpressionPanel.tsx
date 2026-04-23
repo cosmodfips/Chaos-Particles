@@ -50,6 +50,16 @@ export const VideoExpressionPanel: React.FC = () => {
     setFlowStrength,
     pointSize,
     setPointSize,
+    shaderLayerCount,
+    setShaderLayerCount,
+    shaderDeflectionDistance,
+    setShaderDeflectionDistance,
+    shaderParticipation,
+    setShaderParticipation,
+    shaderDepthSpacing,
+    setShaderDepthSpacing,
+    shaderRotationOffset,
+    setShaderRotationOffset,
     applyTonePreset,
   } = useVideoExpressionStore();
 
@@ -287,6 +297,66 @@ export const VideoExpressionPanel: React.FC = () => {
                 step={0.01}
                 value={pointSize}
                 onChange={(e) => setPointSize(parseFloat(e.target.value))}
+              />
+            </label>
+            <label className="block text-xs text-white/60">
+              Shader 层数: {shaderLayerCount}
+              <input
+                className="w-full mt-1"
+                type="range"
+                min={1}
+                max={8}
+                step={1}
+                value={shaderLayerCount}
+                onChange={(e) => setShaderLayerCount(parseInt(e.target.value, 10))}
+              />
+            </label>
+            <label className="block text-xs text-white/60">
+              偏转距离: {shaderDeflectionDistance.toFixed(2)}
+              <input
+                className="w-full mt-1"
+                type="range"
+                min={0}
+                max={3}
+                step={0.05}
+                value={shaderDeflectionDistance}
+                onChange={(e) => setShaderDeflectionDistance(parseFloat(e.target.value))}
+              />
+            </label>
+            <label className="block text-xs text-white/60">
+              参与比例: {shaderParticipation.toFixed(2)}
+              <input
+                className="w-full mt-1"
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={shaderParticipation}
+                onChange={(e) => setShaderParticipation(parseFloat(e.target.value))}
+              />
+            </label>
+            <label className="block text-xs text-white/60">
+              纵深间距: {shaderDepthSpacing.toFixed(2)}
+              <input
+                className="w-full mt-1"
+                type="range"
+                min={0}
+                max={0.8}
+                step={0.01}
+                value={shaderDepthSpacing}
+                onChange={(e) => setShaderDepthSpacing(parseFloat(e.target.value))}
+              />
+            </label>
+            <label className="block text-xs text-white/60">
+              偏转起始角: {shaderRotationOffset.toFixed(0)}°
+              <input
+                className="w-full mt-1"
+                type="range"
+                min={-180}
+                max={180}
+                step={1}
+                value={shaderRotationOffset}
+                onChange={(e) => setShaderRotationOffset(parseFloat(e.target.value))}
               />
             </label>
           </div>

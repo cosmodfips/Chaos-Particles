@@ -25,6 +25,11 @@ export const VideoExpressionLayer: React.FC = () => {
     flowStrength,
     pointSize,
     maxPoints,
+    shaderLayerCount,
+    shaderDeflectionDistance,
+    shaderParticipation,
+    shaderDepthSpacing,
+    shaderRotationOffset,
   } = useVideoExpressionStore();
 
   const isActive = enabled && renderMode !== 'text';
@@ -49,6 +54,11 @@ export const VideoExpressionLayer: React.FC = () => {
       flowStrength,
       pointSize,
       maxPoints,
+      shaderLayerCount,
+      shaderDeflectionDistance,
+      shaderParticipation,
+      shaderDepthSpacing,
+      shaderRotationOffset,
     }),
     [
       enabled,
@@ -64,6 +74,11 @@ export const VideoExpressionLayer: React.FC = () => {
       flowStrength,
       pointSize,
       maxPoints,
+      shaderLayerCount,
+      shaderDeflectionDistance,
+      shaderParticipation,
+      shaderDepthSpacing,
+      shaderRotationOffset,
     ]
   );
 
